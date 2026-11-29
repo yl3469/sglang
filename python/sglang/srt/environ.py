@@ -586,6 +586,10 @@ class Envs:
     # Timing probe: run the swap-in fully but skip the host->device KV bytes,
     # measuring the "IO is free" floor. GARBAGE OUTPUT -- benchmarking only.
     SGLANG_DEBUG_HISPARSE_SKIP_IO = EnvBool(False)
+    # DeepSeek-V4 HiSparse: ratio-4 layers whose compressed history stays in device
+    # memory (no host copy, no swap-in) while the others offload. A count k, spread
+    # evenly over the ratio-4 layers, or a comma-separated list of layer ids.
+    SGLANG_HISPARSE_RESIDENT_LAYERS = EnvStr("")
     # Master switch for all async-asserted invariant probes (NaN, Inf, OOB,
     # page alignment). Off in prod; tests turn it on to fail-fast on
     # numerical / index violations instead of getting silent NaN cascades.

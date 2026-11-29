@@ -1140,7 +1140,17 @@ class C4IndexerBackendMixin:
             else:
                 run_paged_indexer(all_rows, deep_gemm_metadata)
 
-        if hisparse_coordinator is not None:
+        if (
+            hisparse_coordinator is not None
+            and c4_indexer.layer_id
+            in getattr(token_to_kv_pool, "c4_resident_layer_ids", ())
+        ):
+            # Resident ratio-4 layer: the page indices already address its full-size
+            # pool. flash_mla C4 attention requires int32 page indices.
+            core_metadata.c4_sparse_page_indices = (
+                core_metadata.c4_sparse_page_indices.to(torch.int32)
+            )
+        elif hisparse_coordinator is not None:
             if hisparse_decode:
                 compress_layer_id = token_to_kv_pool.layer_mapping[
                     c4_indexer.layer_id

@@ -152,3 +152,39 @@ def register_sparse_coordinator(coordinator: SparseCoordinator) -> None:
 
 def get_sparse_coordinator() -> Optional[SparseCoordinator]:
     return _global_sparse_coordinator
+
+
+def hisparse_resident_layers(c4_layer_ids) -> frozenset:
+    """DeepSeek-V4 ratio-4 layers kept resident in device memory under HiSparse.
+
+    ``SGLANG_HISPARSE_RESIDENT_LAYERS`` is a count k, spread evenly over
+    ``c4_layer_ids``, or a comma-separated list of layer ids. Their compressed
+    history is then held only on the device, the other ratio-4 layers' only on the
+    host, so the two memory budgets add up. At least one layer must stay offloaded.
+    """
+    from sglang.srt.environ import envs
+
+    spec = (envs.SGLANG_HISPARSE_RESIDENT_LAYERS.get() or "").strip()
+    c4_layer_ids = list(c4_layer_ids)
+    if not spec or not c4_layer_ids:
+        return frozenset()
+    if "," in spec:
+        chosen = {int(tok) for tok in spec.split(",") if tok.strip()}
+        unknown = chosen - set(c4_layer_ids)
+        if unknown:
+            raise ValueError(
+                f"SGLANG_HISPARSE_RESIDENT_LAYERS: {sorted(unknown)} are not ratio-4 layers"
+            )
+    else:
+        count = int(spec)
+        if count < 0:
+            raise ValueError("SGLANG_HISPARSE_RESIDENT_LAYERS must not be negative")
+        count = min(count, len(c4_layer_ids))
+        chosen = {
+            c4_layer_ids[int((j + 0.5) * len(c4_layer_ids) / count)] for j in range(count)
+        }
+    if len(chosen) >= len(c4_layer_ids):
+        raise ValueError(
+            "SGLANG_HISPARSE_RESIDENT_LAYERS must leave at least one ratio-4 layer offloaded"
+        )
+    return frozenset(chosen)

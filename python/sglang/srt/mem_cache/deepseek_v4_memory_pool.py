@@ -1947,7 +1947,60 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             )
             assert not self._unified_kv, "unified_kv has no low compress ratio layout"
 
+        # HiSparse ratio-4 layers kept resident: a full-size pool of their own, addressed
+        # by the logical compressed loc like the ratio-4 pool without HiSparse.
+        self.c4_resident_layer_ids: frozenset = frozenset()
+        self.c4_resident_kv_pool: Optional[DeepSeekV4SingleKVPool] = None
         if not self._unified_kv:
+            if enable_hisparse and layer_counts.get(4):
+                from sglang.srt.mem_cache.sparsity.factory import (
+                    hisparse_resident_layers,
+                )
+
+                self.c4_resident_layer_ids = hisparse_resident_layers(
+                    idx
+                    for idx in range(self._stage_start, self._stage_end)
+                    if self.compression_ratios[idx] == 4
+                )
+            if self.c4_resident_layer_ids:
+                from sglang.srt.runtime_context import get_disagg, get_memory
+
+                # Prototype scope: a prefill on this server writes resident layers
+                # straight into their pool. The PD receive path and HiCache still
+                # assume every ratio-4 layer lives in the HiSparse pools.
+                # A decode server with the fake transfer backend receives no KV, so
+                # it only exercises the decode path and is allowed.
+                disagg = get_disagg()
+                if disagg.disaggregation_mode not in (None, "null") and not (
+                    disagg.disaggregation_mode == "decode"
+                    and getattr(disagg, "disaggregation_transfer_backend", None) == "fake"
+                ):
+                    raise ValueError(
+                        "SGLANG_HISPARSE_RESIDENT_LAYERS is not supported with PD "
+                        "disaggregation yet."
+                    )
+                if get_memory().enable_hierarchical_cache:
+                    raise ValueError(
+                        "SGLANG_HISPARSE_RESIDENT_LAYERS is not supported with "
+                        "--enable-hierarchical-cache yet."
+                    )
+                layer_counts[4] -= len(self.c4_resident_layer_ids)
+                self.c4_resident_kv_pool = self._make_kv_pool(
+                    size=self.c4_logical_size,
+                    page_size=page_size // 4,
+                    dtype=dtype,
+                    layer_num=len(self.c4_resident_layer_ids),
+                    device=device,
+                    enable_memory_saver=enable_memory_saver,
+                    global_page_size=page_size,
+                    cls=kv_pool_cls,
+                    kv_layout=self.compressed_kv_layout(4),
+                )
+                logger.info(
+                    "DeepSeek-V4 HiSparse: ratio-4 layers "
+                    f"{sorted(self.c4_resident_layer_ids)} stay resident in device memory; "
+                    f"{layer_counts[4]} offload"
+                )
             for ratio, config in configs.items():
                 pool_cls = kv_pool_cls
                 extra = {}
@@ -2220,6 +2273,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
 
     def _init_compressed_layer_mapping(self):
         layer_counts = {0: 0, **{ratio: 0 for ratio in self.kv_pools}}
+        resident_count = 0
         total_L = len(self.compression_ratios)
         self.layer_mapping: List[Optional[DeepSeekV4LayerItem]] = [None] * total_L
 
@@ -2230,6 +2284,15 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             if ratio in (1, 2):
                 sources = self.sources_by_ratio[ratio]
                 compress_layer_id = sources.index(self.source_layer_of(idx))
+            elif ratio == 4 and idx in getattr(self, "c4_resident_layer_ids", ()):
+                # Resident under HiSparse: its own layer index in the full-size pool.
+                self.layer_mapping[idx] = DeepSeekV4LayerItem(
+                    compress_ratio=ratio,
+                    compress_layer_id=resident_count,
+                    compress_kv_pool=self.c4_resident_kv_pool,
+                )
+                resident_count += 1
+                continue
             else:
                 compress_layer_id = layer_counts[ratio]
                 layer_counts[ratio] += 1
