@@ -486,8 +486,11 @@ def _fused_rope_cat_and_cache(
     else:
         cos, sin = attn.rotary_emb.cos_cache, attn.rotary_emb.sin_cache
     kv_pool = get_token_to_kv_pool()
-    if isinstance(kv_pool, HiSparseDSATokenToKVPool):
+    if isinstance(kv_pool, HiSparseDSATokenToKVPool) and not kv_pool.is_resident_layer(
+        attn.attn_mqa.layer_id
+    ):
         # The fused write bypasses set_mla_kv_buffer()'s logical-to-device mapping.
+        # A resident layer (SGLANG_HISPARSE_RESIDENT_LAYERS) is written at logical locs.
         out_cache_loc = kv_pool.translate_loc_to_hisparse_device(out_cache_loc)
     # AITER reads slot_mapping with stride 1, including on the resident path.
     out_cache_loc = out_cache_loc.contiguous()

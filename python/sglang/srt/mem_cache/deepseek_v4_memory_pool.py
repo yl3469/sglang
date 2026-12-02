@@ -1963,27 +1963,11 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                     if self.compression_ratios[idx] == 4
                 )
             if self.c4_resident_layer_ids:
-                from sglang.srt.runtime_context import get_disagg, get_memory
+                from sglang.srt.mem_cache.sparsity.factory import (
+                    check_hisparse_resident_layers_supported,
+                )
 
-                # Prototype scope: a prefill on this server writes resident layers
-                # straight into their pool. The PD receive path and HiCache still
-                # assume every ratio-4 layer lives in the HiSparse pools.
-                # A decode server with the fake transfer backend receives no KV, so
-                # it only exercises the decode path and is allowed.
-                disagg = get_disagg()
-                if disagg.disaggregation_mode not in (None, "null") and not (
-                    disagg.disaggregation_mode == "decode"
-                    and getattr(disagg, "disaggregation_transfer_backend", None) == "fake"
-                ):
-                    raise ValueError(
-                        "SGLANG_HISPARSE_RESIDENT_LAYERS is not supported with PD "
-                        "disaggregation yet."
-                    )
-                if get_memory().enable_hierarchical_cache:
-                    raise ValueError(
-                        "SGLANG_HISPARSE_RESIDENT_LAYERS is not supported with "
-                        "--enable-hierarchical-cache yet."
-                    )
+                check_hisparse_resident_layers_supported()
                 layer_counts[4] -= len(self.c4_resident_layer_ids)
                 self.c4_resident_kv_pool = self._make_kv_pool(
                     size=self.c4_logical_size,

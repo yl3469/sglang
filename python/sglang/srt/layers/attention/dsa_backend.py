@@ -136,6 +136,7 @@ from sglang.srt.layers.dcp.layout import (
     get_dcp_lens,
 )
 from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
+from sglang.srt.mem_cache.hisparse_memory_pool import hisparse_resident_page_table
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -1501,6 +1502,23 @@ class DeepseekSparseAttnBackend(
         from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
 
         metadata.topk_v2_plan.copy_(plan_topk_v2(metadata.dsa_seqlens_expanded))
+
+    def _is_hisparse_resident_layer(self, layer_id: int) -> bool:
+        """Whether HiSparse keeps this layer resident (SGLANG_HISPARSE_RESIDENT_LAYERS):
+        its KV is addressed by the logical loc, with no hot buffer or swap-in."""
+        is_resident = getattr(self.token_to_kv_pool, "is_resident_layer", None)
+        return is_resident is not None and is_resident(layer_id)
+
+    def _hisparse_resident_page_table(
+        self,
+        req_pool_indices: torch.Tensor,
+        topk_positions: torch.Tensor,
+        num_steps: int = 1,
+    ) -> torch.Tensor:
+        """The logical locs of a resident layer's top-k positions (no swap-in)."""
+        return hisparse_resident_page_table(
+            self.req_to_token, req_pool_indices, topk_positions, num_steps
+        )
 
     def _get_fused_topk_page_table(self, topk_indices: torch.Tensor) -> torch.Tensor:
         if (
@@ -2934,7 +2952,20 @@ class DeepseekSparseAttnBackend(
                 )
 
         # todo hisparse: to cover more backends
-        if self.hisparse_coordinator is not None:
+        if self.hisparse_coordinator is not None and self._is_hisparse_resident_layer(
+            layer.layer_id
+        ):
+            # A resident layer is read like DSA without HiSparse: at logical locs,
+            # which page_table_1 already holds outside verify. Under HiSparse the
+            # verify top-k are positions (the indexer runs unfused), so map them.
+            if forward_batch.forward_mode.is_target_verify():
+                assert topk_indices is not None
+                page_table_1 = self._hisparse_resident_page_table(
+                    forward_batch.req_pool_indices,
+                    topk_indices,
+                    num_steps=self.speculative_num_draft_tokens,
+                )
+        elif self.hisparse_coordinator is not None:
             if forward_batch.forward_mode.is_target_verify():
                 num_reqs = forward_batch.req_pool_indices.shape[0]
                 num_steps = self.speculative_num_draft_tokens
@@ -3279,7 +3310,14 @@ class DeepseekSparseAttnBackend(
         if topk_indices is not None:
             topk_indices = self._pad_topk_indices(topk_indices, q_nope.shape[0])
 
-        if self.hisparse_coordinator is not None:
+        if self.hisparse_coordinator is not None and self._is_hisparse_resident_layer(
+            layer.layer_id
+        ):
+            # Resident layer: the top-k positions map to logical locs, no swap-in.
+            page_table_1 = self._hisparse_resident_page_table(
+                forward_batch.req_pool_indices, topk_indices
+            )
+        elif self.hisparse_coordinator is not None:
             page_table_1 = self.hisparse_coordinator.swap_in_selected_pages(
                 forward_batch.req_pool_indices,
                 forward_batch.seq_lens,

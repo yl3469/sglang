@@ -24,11 +24,42 @@ from sglang.srt.mem_cache.memory_pool import (
     MHATokenToKVPool,
     unwrap_write_loc,
 )
+from sglang.srt.utils.async_probe import maybe_detect_oob
 
 # mapping on device memory, host memory and memory allocator
 
 
 logger = logging.getLogger(__name__)
+
+
+def hisparse_resident_page_table(
+    req_to_token: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    topk_positions: torch.Tensor,
+    num_steps: int = 1,
+) -> torch.Tensor:
+    """The logical locs (int32) of a resident layer's top-k token positions.
+
+    A layer kept resident (SGLANG_HISPARSE_RESIDENT_LAYERS) is read at logical locs,
+    like a DSA pool without HiSparse, so its top-k positions map through
+    ``req_to_token`` instead of the HiSparse swap-in. ``topk_positions`` has
+    ``num_steps`` rows per request, in request order (the layout the swap-in takes).
+    Padding (-1) stays -1, as in ``transform_index_page_table_decode``; rows past the
+    requests are padding. No host sync, so it can run inside a CUDA graph.
+    """
+    num_rows = topk_positions.shape[0]
+    req_rows = req_pool_indices.to(torch.int64)
+    if num_steps > 1:
+        req_rows = req_rows[:, None].expand(-1, num_steps).reshape(-1)
+    valid = topk_positions >= 0
+    num_req_rows = req_rows.shape[0]
+    if num_req_rows < num_rows:
+        req_rows = torch.cat([req_rows, req_rows.new_zeros(num_rows - num_req_rows)])
+        valid[num_req_rows:] = False
+    elif num_req_rows > num_rows:
+        req_rows = req_rows[:num_rows]
+    locs = req_to_token[req_rows[:, None], topk_positions.clamp(min=0).to(torch.int64)]
+    return torch.where(valid, locs, -1).to(torch.int32)
 
 
 class _MappedIndexKeyCache(IndexKeyCache):
@@ -79,6 +110,7 @@ class HiSparseDSATokenToKVPool(HiSparseDevicePoolMappingMixin, DSATokenToKVPool)
         kv_scale_ue8m0: bool = False,
         fp8_cast_on_write: bool = False,
         use_fp4_indexer: bool = False,
+        resident_layer_ids: frozenset = frozenset(),
     ):
         # The parent constructors create the buffers: paged residency maps them
         # into address ranges whose sizes follow from the index-key reservation.
@@ -87,6 +119,24 @@ class HiSparseDSATokenToKVPool(HiSparseDevicePoolMappingMixin, DSATokenToKVPool)
         self._hs_va = None
         # Whether a PD prefill can write the pool's device rows and index keys.
         self.hs_peer_writable = False
+        # SGLANG_HISPARSE_RESIDENT_LAYERS: these layers (model layer ids) hold the
+        # whole logical pool in a buffer of their own, addressed by the logical loc
+        # like a DSA pool without HiSparse. Attention writes and reads them without
+        # the HiSparse mapping, and the coordinator runs no swap-in for them.
+        self.hs_resident_layer_ids = frozenset(resident_layer_ids)
+        stage_start = 0 if start_layer is None else start_layer
+        self._hs_resident_local = frozenset(
+            layer_id - stage_start for layer_id in self.hs_resident_layer_ids
+        )
+        # The logical pool's size (= index_buf_size below, which the parent sets later).
+        self._hs_logical_size = (
+            int(size * host_to_device_ratio) // page_size * page_size
+        )
+        if self.hs_resident_layer_ids and envs.SGLANG_HISPARSE_PAGED.get():
+            raise ValueError(
+                "SGLANG_HISPARSE_RESIDENT_LAYERS is not supported with "
+                "SGLANG_HISPARSE_PAGED yet."
+            )
         # The host pool's tokens over the device pool's: the logical ratio unless
         # exclusive placement names a smaller host pool.
         self._hs_host_ratio = host_to_device_ratio
@@ -152,6 +202,30 @@ class HiSparseDSATokenToKVPool(HiSparseDevicePoolMappingMixin, DSATokenToKVPool)
         )
         self.bytes_per_token = self.kv_cache_dim * self.dtype.itemsize
         self.data_strides = torch.full_like(self.data_ptrs, self.bytes_per_token)
+        # Slot-to-slot copies (accepted draft tokens) move hot-buffer rows: only the
+        # offloaded layers have them; a resident layer's rows are logical locs.
+        offloaded = [
+            i for i in range(self.layer_num) if i not in self._hs_resident_local
+        ]
+        self._hs_offloaded_data_ptrs = self.data_ptrs[offloaded]
+        self._hs_offloaded_data_strides = self.data_strides[offloaded]
+        if self.hs_resident_layer_ids:
+            logger.info(
+                "HiSparse DSA: layers %s stay resident in device memory "
+                "(%d rows each); %d layers offload",
+                sorted(self.hs_resident_layer_ids),
+                self._hs_logical_size + self.page_size,
+                len(offloaded),
+            )
+
+    def is_resident_layer(self, layer_id: int) -> bool:
+        """Whether a model layer id is kept resident (SGLANG_HISPARSE_RESIDENT_LAYERS)."""
+        return layer_id in self.hs_resident_layer_ids
+
+    def layer_buffer_rows(self, layer_index: int) -> int:
+        if layer_index in self._hs_resident_local:
+            return self._hs_logical_size + self.page_size
+        return super().layer_buffer_rows(layer_index)
 
     # ---- elastic range ------------------------------------------------------------------------------------------------
     def _create_buffers(self):
@@ -359,7 +433,8 @@ class HiSparseDSATokenToKVPool(HiSparseDevicePoolMappingMixin, DSATokenToKVPool)
         cache_v: torch.Tensor,
     ):
         loc, _, _ = unwrap_write_loc(loc_info)
-        loc = self.translate_loc_to_hisparse_device(loc)
+        if not self.is_resident_layer(layer.layer_id):
+            loc = self.translate_loc_to_hisparse_device(loc)
         super().set_kv_buffer(layer, loc, cache_k, cache_v)
 
     def set_mla_kv_buffer(
@@ -371,9 +446,25 @@ class HiSparseDSATokenToKVPool(HiSparseDevicePoolMappingMixin, DSATokenToKVPool)
         layer_id_override: Optional[int] = None,
     ):
         loc, _, _ = unwrap_write_loc(loc_info)
-        loc = self.hs_write_slots(
-            loc, layer_id_override if layer_id_override is not None else layer.layer_id
+        layer_id = (
+            layer_id_override if layer_id_override is not None else layer.layer_id
         )
+        if self.is_resident_layer(layer_id):
+            # Logical locs: the parent's bound check is the hot buffer's size.
+            maybe_detect_oob(
+                loc,
+                0,
+                self._hs_logical_size + self.page_size,
+                "set_mla_kv_buffer (HiSparse resident layer)",
+            )
+            self._write_mla_kv_buffer(
+                self.kv_buffer[layer_id - self.start_layer],
+                loc,
+                cache_k_nope,
+                cache_k_rope,
+            )
+            return
+        loc = self.hs_write_slots(loc, layer_id)
         super().set_mla_kv_buffer(
             layer,
             loc,
@@ -389,7 +480,11 @@ class HiSparseDSATokenToKVPool(HiSparseDevicePoolMappingMixin, DSATokenToKVPool)
         dst_dtype: Optional[torch.dtype] = None,
         layer_id_override: Optional[int] = None,
     ):
-        loc = self.translate_loc_to_hisparse_device(loc)
+        layer_id = (
+            layer_id_override if layer_id_override is not None else layer.layer_id
+        )
+        if not self.is_resident_layer(layer_id):
+            loc = self.translate_loc_to_hisparse_device(loc)
         return super().get_mla_kv_buffer(
             layer, loc, dst_dtype, layer_id_override=layer_id_override
         )
@@ -409,8 +504,8 @@ class HiSparseDSATokenToKVPool(HiSparseDevicePoolMappingMixin, DSATokenToKVPool)
             src = src_indices[start : start + 256].contiguous()
             dst = dst_indices[start : start + 256].contiguous()
             copy_all_layer_kv_cache_func(
-                self.data_ptrs,
-                self.data_strides,
+                self._hs_offloaded_data_ptrs,
+                self._hs_offloaded_data_strides,
                 dst,
                 src,
                 src.numel(),

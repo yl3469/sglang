@@ -540,6 +540,30 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     * kv_size
                 )
 
+            if (
+                kvc.server_args.enable_hisparse
+                and not kvc.is_draft_worker
+                and is_deepseek_dsa(model_config.hf_config)
+                and effective_num_layers
+            ):
+                from sglang.srt.mem_cache.sparsity import parse_hisparse_config
+                from sglang.srt.mem_cache.sparsity.factory import (
+                    dsa_hisparse_resident_layers,
+                )
+
+                # A resident layer holds the logical pool (host_to_device_ratio x
+                # the device pool) on the device instead of a hot-buffer slot.
+                num_resident = len(
+                    dsa_hisparse_resident_layers(
+                        kvc.layer_info.start_layer, kvc.layer_info.end_layer
+                    )
+                )
+                if num_resident:
+                    ratio = parse_hisparse_config().host_to_device_ratio
+                    cell_size += int(
+                        cell_size * num_resident * (ratio - 1) / effective_num_layers
+                    )
+
             # Add indexer KV cache overhead for DSA models (DeepSeek V3.2)
             if is_deepseek_dsa(model_config.hf_config):
                 # The index-K buffer is replicated under DCP while the latent KV
@@ -1706,9 +1730,9 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
                 # Resident layers hold the whole ratio-4 history on the device.
                 layers = self.num_layers(4)
                 resident = len(hisparse_resident_layers(self.stage_owner_layers[4]))
-                c4_frac = (
-                    (layers - resident) / self.c4_shrink_factor + resident
-                ) / (4 * layers)
+                c4_frac = ((layers - resident) / self.c4_shrink_factor + resident) / (
+                    4 * layers
+                )
             return (
                 c4_frac * self._get_paged_kv_bytes_per_token(4)
                 + 1 / 4 * self.indexer_bytes_per_token

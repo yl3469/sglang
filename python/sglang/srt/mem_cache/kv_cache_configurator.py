@@ -2598,6 +2598,17 @@ class KVCacheConfigurator:
             pool_kwargs["host_to_device_ratio"] = (
                 parse_hisparse_config().host_to_device_ratio
             )
+            from sglang.srt.mem_cache.sparsity.factory import (
+                check_hisparse_resident_layers_supported,
+                dsa_hisparse_resident_layers,
+            )
+
+            resident = dsa_hisparse_resident_layers(
+                self.layer_info.start_layer, self.layer_info.end_layer
+            )
+            if resident:
+                check_hisparse_resident_layers_supported()
+                pool_kwargs["resident_layer_ids"] = resident
         elif dsa_cp_layer_shard_rank is not None:
             reject_out_of_tree_path(
                 current_platform, subsystem="the CP layer-split DSA KV pool"
@@ -2961,6 +2972,12 @@ class KVCacheConfigurator:
             extra_args["host_to_device_ratio"] = (
                 parse_hisparse_config().host_to_device_ratio
             )
+            if envs.SGLANG_HISPARSE_RESIDENT_LAYERS.get():
+                # The hybrid pool renumbers its full-attention layers.
+                raise ValueError(
+                    "SGLANG_HISPARSE_RESIDENT_LAYERS is not supported for hybrid "
+                    "(linear-attention) DSA models yet."
+                )
         from sglang.srt.layers.attention.qsa.config import (
             parse_qsa_profile,
         )

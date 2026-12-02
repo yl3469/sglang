@@ -148,23 +148,36 @@ def resolve_shared_index_layers(
 
 def _build_prefetch_groups(
     is_shared_index_layer: List[bool],
+    resident_layers: frozenset = frozenset(),
 ) -> Tuple[Dict[int, List[int]], List[int]]:
     """Group consecutive shared-index (skip) layers under their anchor layer.
 
     Returns (groups, slot): anchor layer_id -> ordered skip layers, and each
     skip layer's position in its group (indexes the per-slot prefetch events).
+
+    Resident layers (SGLANG_HISPARSE_RESIDENT_LAYERS) have no hot buffer and run
+    no swap-in, so they are in no group. When an anchor is resident, the first
+    offloaded skip layer after it swaps in for itself (the top-k is shared, so it
+    has what the anchor would have used) and anchors the rest.
     """
     groups: Dict[int, List[int]] = {}
     slot = [0] * len(is_shared_index_layer)
     anchor = None
+    seen_compute = False
     for i, is_shared in enumerate(is_shared_index_layer):
         if not is_shared:
-            anchor = i  # compute layer; anchors the skip layers after it
-            continue
-        assert anchor is not None, (
+            seen_compute = True
+        assert seen_compute, (
             f"shared-index (skip) layer {i} has no preceding compute layer; "
             "the model's index-topk pattern is invalid"
         )
+        if i in resident_layers:
+            if not is_shared:
+                anchor = None  # the skip layers after it need an offloaded anchor
+            continue
+        if not is_shared or anchor is None:
+            anchor = i  # anchors the offloaded skip layers after it
+            continue
         group = groups.setdefault(anchor, [])
         slot[i] = len(group)
         group.append(i)
@@ -835,6 +848,11 @@ class HiSparseCoordinator:
         )
         self.is_m3_hisparse = isinstance(kvcache, MiniMaxSparseKVPool)
         self.mem_pool_device = self.token_to_kv_pool_allocator.get_hisparse_kvcache()
+        # Pool-local indices of the layers kept resident (SGLANG_HISPARSE_RESIDENT_LAYERS):
+        # no hot buffer, no swap-in, no preload.
+        self._resident_pool_layers = frozenset(
+            getattr(self.mem_pool_device, "_hs_resident_local", ())
+        )
         # Paged residency: the host pool lives in the device pool's address range.
         self._hs_unified = getattr(self.mem_pool_device, "_hs_va", None) is not None
         # Rows, pages and tokens per row of that pool, as paging sees them.
@@ -1241,11 +1259,15 @@ class HiSparseCoordinator:
                 "copy_cache_planned_mla is unavailable; using synchronous swap-in."
             )
             shared_index_layers = None
-        self._is_shared_index_layer = list(shared_index_layers or [False] * layer_num)
-        self.enable_prefetch = any(self._is_shared_index_layer)
         self._prefetch_groups, self._prefetch_slot = _build_prefetch_groups(
-            self._is_shared_index_layer
+            list(shared_index_layers or [False] * layer_num),
+            self._resident_pool_layers,
         )
+        # A layer waits for a prefetched copy only as a member of a group; a skip
+        # layer that lost its anchor to residency swaps in for itself.
+        grouped = {i for group in self._prefetch_groups.values() for i in group}
+        self._is_shared_index_layer = [i in grouped for i in range(layer_num)]
+        self.enable_prefetch = any(self._is_shared_index_layer)
         if not self.enable_prefetch:
             return
 
@@ -1511,6 +1533,8 @@ class HiSparseCoordinator:
             else range(self.mem_pool_device.layer_num)
         )
         for layer_id in layer_ids:
+            if layer_id in self._resident_pool_layers:
+                continue  # its rows are logical locs, filled by the prefill
             self.mem_pool_host.load_to_device_per_layer(
                 self.mem_pool_device,
                 host_indices,

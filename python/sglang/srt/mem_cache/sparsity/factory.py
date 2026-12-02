@@ -154,37 +154,74 @@ def get_sparse_coordinator() -> Optional[SparseCoordinator]:
     return _global_sparse_coordinator
 
 
-def hisparse_resident_layers(c4_layer_ids) -> frozenset:
-    """DeepSeek-V4 ratio-4 layers kept resident in device memory under HiSparse.
+def hisparse_resident_layers(candidate_layer_ids, what: str = "ratio-4") -> frozenset:
+    """Layers kept resident in device memory under HiSparse.
 
     ``SGLANG_HISPARSE_RESIDENT_LAYERS`` is a count k, spread evenly over
-    ``c4_layer_ids``, or a comma-separated list of layer ids. Their compressed
-    history is then held only on the device, the other ratio-4 layers' only on the
-    host, so the two memory budgets add up. At least one layer must stay offloaded.
+    ``candidate_layer_ids``, or a comma-separated list of layer ids. A resident
+    layer holds its whole history in a device pool of its own and skips the host
+    pool and the swap-in; the other candidates stay under HiSparse, so the device
+    and host budgets add up. At least one candidate must stay offloaded.
+
+    The candidates are DeepSeek-V4's ratio-4 layers, or every attention layer of a
+    DSA model (GLM-5.x, DeepSeek-V3.2); ``what`` names them in errors.
     """
     from sglang.srt.environ import envs
 
     spec = (envs.SGLANG_HISPARSE_RESIDENT_LAYERS.get() or "").strip()
-    c4_layer_ids = list(c4_layer_ids)
-    if not spec or not c4_layer_ids:
+    candidate_layer_ids = list(candidate_layer_ids)
+    if not spec or not candidate_layer_ids:
         return frozenset()
     if "," in spec:
         chosen = {int(tok) for tok in spec.split(",") if tok.strip()}
-        unknown = chosen - set(c4_layer_ids)
+        unknown = chosen - set(candidate_layer_ids)
         if unknown:
             raise ValueError(
-                f"SGLANG_HISPARSE_RESIDENT_LAYERS: {sorted(unknown)} are not ratio-4 layers"
+                f"SGLANG_HISPARSE_RESIDENT_LAYERS: {sorted(unknown)} are not {what} layers"
             )
     else:
         count = int(spec)
         if count < 0:
             raise ValueError("SGLANG_HISPARSE_RESIDENT_LAYERS must not be negative")
-        count = min(count, len(c4_layer_ids))
+        count = min(count, len(candidate_layer_ids))
         chosen = {
-            c4_layer_ids[int((j + 0.5) * len(c4_layer_ids) / count)] for j in range(count)
+            candidate_layer_ids[int((j + 0.5) * len(candidate_layer_ids) / count)]
+            for j in range(count)
         }
-    if len(chosen) >= len(c4_layer_ids):
+    if len(chosen) >= len(candidate_layer_ids):
         raise ValueError(
-            "SGLANG_HISPARSE_RESIDENT_LAYERS must leave at least one ratio-4 layer offloaded"
+            "SGLANG_HISPARSE_RESIDENT_LAYERS must leave at least one "
+            f"{what} layer offloaded"
         )
     return frozenset(chosen)
+
+
+def check_hisparse_resident_layers_supported() -> None:
+    """Reject the paths that still assume every HiSparse layer is in the HiSparse pools.
+
+    A prefill on the same server writes resident layers straight into their pool. The
+    PD receive path and the hierarchical cache do not know about resident layers. A
+    decode server with the fake transfer backend receives no KV, so it only exercises
+    the decode path and is allowed.
+    """
+    from sglang.srt.runtime_context import get_disagg, get_memory
+
+    disagg = get_disagg()
+    if disagg.disaggregation_mode not in (None, "null") and not (
+        disagg.disaggregation_mode == "decode"
+        and getattr(disagg, "disaggregation_transfer_backend", None) == "fake"
+    ):
+        raise ValueError(
+            "SGLANG_HISPARSE_RESIDENT_LAYERS is not supported with PD "
+            "disaggregation yet."
+        )
+    if get_memory().enable_hierarchical_cache:
+        raise ValueError(
+            "SGLANG_HISPARSE_RESIDENT_LAYERS is not supported with "
+            "--enable-hierarchical-cache yet."
+        )
+
+
+def dsa_hisparse_resident_layers(start_layer: int, end_layer: int) -> frozenset:
+    """DSA attention layers of this pipeline stage kept resident under HiSparse."""
+    return hisparse_resident_layers(range(start_layer, end_layer), what="attention")
