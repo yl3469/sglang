@@ -110,6 +110,23 @@ class TestHiSparseResidentLayers(CustomTestCase):
         )
         self.assertEqual(pool.get_extra_key_page_size(3), pool.get_extra_key_page_size(1))
 
+    def test_resident_layer_has_index_keys_of_its_own(self):
+        # Resident layer 3 and offloaded layer 1 both have compress_layer_id 0; their
+        # index keys live in the one ratio-4 indexer pool and must not overlap.
+        with mock.patch.dict(os.environ, {ENV: "3,"}):
+            pool = _pool()
+        self.assertEqual(pool.index_pools[4].layer_num, 3)
+        self.assertEqual([pool.index_layer_id(l) for l in (1, 3, 5)], [0, 2, 1])
+        ptrs = {l: pool.get_index_k_with_scale_buffer(l).data_ptr() for l in (1, 3, 5)}
+        self.assertEqual(len(set(ptrs.values())), 3)
+
+        with mock.patch.dict(os.environ, {ENV: ""}):
+            pool = _pool()
+        self.assertEqual(
+            [pool.index_layer_id(l) for l in (1, 3, 5)],
+            [pool.layer_mapping[l].compress_layer_id for l in (1, 3, 5)],
+        )
+
     def test_count_spreads_over_the_stage_layers(self):
         with mock.patch.dict(os.environ, {ENV: "1"}):
             pool = _pool()

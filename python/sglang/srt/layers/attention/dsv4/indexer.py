@@ -1179,10 +1179,11 @@ class C4IndexerBackendMixin:
                 )
 
         if capture_enabled:
-            compress_layer_id = token_to_kv_pool.layer_mapping[
-                c4_indexer.layer_id
-            ].compress_layer_id
-            indexer_capturer.capture(compress_layer_id, raw_indices)
+            # The indexer-pool layer index: resident ratio-4 layers number their
+            # KV pool from 0 like the offloaded ones, so compress_layer_id collides.
+            indexer_capturer.capture(
+                token_to_kv_pool.index_layer_id(c4_indexer.layer_id), raw_indices
+            )
 
 
 class C4Indexer(nn.Module):
