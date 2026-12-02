@@ -145,15 +145,15 @@ class TestResidentPool(_ContextCase):
         self.assertTrue(pool.is_resident_layer(1))
         self.assertFalse(pool.is_resident_layer(0))
         # Slot-to-slot copies (accepted draft tokens) cover the offloaded layers only.
-        torch.testing.assert_close(
-            pool._hs_offloaded_data_ptrs, pool.data_ptrs[[0, 2, 3]]
-        )
-        self.assertEqual(pool._hs_offloaded_data_strides.numel(), 3)
+        ptrs, strides = pool._hs_offloaded_copy_tables()
+        torch.testing.assert_close(ptrs, pool.data_ptrs[[0, 2, 3]])
+        self.assertEqual(strides.numel(), 3)
 
     def test_default_pool_is_unchanged(self):
         pool = _pool()
         self.assertEqual({buf.shape[0] for buf in pool.kv_buffer}, {SIZE + PAGE})
-        torch.testing.assert_close(pool._hs_offloaded_data_ptrs, pool.data_ptrs)
+        ptrs, _ = pool._hs_offloaded_copy_tables()
+        torch.testing.assert_close(ptrs, pool.data_ptrs)
 
     def test_resident_ids_are_model_layer_ids(self):
         # The second pipeline stage: model layers 4..7 are pool layers 0..3.

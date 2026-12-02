@@ -202,21 +202,32 @@ class HiSparseDSATokenToKVPool(HiSparseDevicePoolMappingMixin, DSATokenToKVPool)
         )
         self.bytes_per_token = self.kv_cache_dim * self.dtype.itemsize
         self.data_strides = torch.full_like(self.data_ptrs, self.bytes_per_token)
-        # Slot-to-slot copies (accepted draft tokens) move hot-buffer rows: only the
-        # offloaded layers have them; a resident layer's rows are logical locs.
-        offloaded = [
-            i for i in range(self.layer_num) if i not in self._hs_resident_local
-        ]
-        self._hs_offloaded_data_ptrs = self.data_ptrs[offloaded]
-        self._hs_offloaded_data_strides = self.data_strides[offloaded]
         if self.hs_resident_layer_ids:
             logger.info(
                 "HiSparse DSA: layers %s stay resident in device memory "
                 "(%d rows each); %d layers offload",
                 sorted(self.hs_resident_layer_ids),
                 self._hs_logical_size + self.page_size,
-                len(offloaded),
+                self.layer_num - len(self._hs_resident_local),
             )
+
+    def _hs_offloaded_copy_tables(self):
+        """`data_ptrs` and `data_strides` of the offloaded layers.
+
+        Slot-to-slot copies (accepted draft tokens) move hot-buffer rows: only the
+        offloaded layers have them; a resident layer's rows are logical locs. Built
+        on first use, so a pool whose tables are set after construction (tests)
+        gets the right ones.
+        """
+        resident = getattr(self, "_hs_resident_local", frozenset())
+        if not resident:
+            return self.data_ptrs, self.data_strides
+        tables = getattr(self, "_hs_offloaded_tables", None)
+        if tables is None:
+            keep = [i for i in range(self.layer_num) if i not in resident]
+            tables = (self.data_ptrs[keep], self.data_strides[keep])
+            self._hs_offloaded_tables = tables
+        return tables
 
     def is_resident_layer(self, layer_id: int) -> bool:
         """Whether a model layer id is kept resident (SGLANG_HISPARSE_RESIDENT_LAYERS)."""
@@ -500,12 +511,13 @@ class HiSparseDSATokenToKVPool(HiSparseDevicePoolMappingMixin, DSATokenToKVPool)
             "byte_tiles": (self.bytes_per_token + 127) // 128,
             "num_warps": 4,
         }
+        data_ptrs, data_strides = self._hs_offloaded_copy_tables()
         for start in range(0, src_indices.numel(), 256):
             src = src_indices[start : start + 256].contiguous()
             dst = dst_indices[start : start + 256].contiguous()
             copy_all_layer_kv_cache_func(
-                self._hs_offloaded_data_ptrs,
-                self._hs_offloaded_data_strides,
+                data_ptrs,
+                data_strides,
                 dst,
                 src,
                 src.numel(),
