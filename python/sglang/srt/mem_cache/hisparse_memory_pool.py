@@ -224,8 +224,16 @@ class HiSparseDSATokenToKVPool(HiSparseDevicePoolMappingMixin, DSATokenToKVPool)
             return self.data_ptrs, self.data_strides
         tables = getattr(self, "_hs_offloaded_tables", None)
         if tables is None:
-            keep = [i for i in range(self.layer_num) if i not in resident]
-            tables = (self.data_ptrs[keep], self.data_strides[keep])
+            keep = torch.tensor(
+                [i for i in range(self.layer_num) if i not in resident],
+                dtype=torch.int64,
+                device=self.data_ptrs.device,
+            )
+            # CUDA has no indexing kernel for uint64: gather through int64 views.
+            tables = tuple(
+                t.view(torch.int64)[keep].view(t.dtype)
+                for t in (self.data_ptrs, self.data_strides)
+            )
             self._hs_offloaded_tables = tables
         return tables
 
