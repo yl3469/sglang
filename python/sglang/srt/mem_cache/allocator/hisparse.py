@@ -861,7 +861,13 @@ class HiSparseTokenToKVPoolAllocator(HiSparsePagedAllocatorMixin, HiSparseAlloca
         )
 
 
-class DeepSeekV4HiSparseTokenToKVPoolAllocator(HiSparseAllocatorBase):
+class DeepSeekV4HiSparseTokenToKVPoolAllocator(
+    HiSparsePagedAllocatorMixin, HiSparseAllocatorBase
+):
+    # Paged residency: a prompt no longer than the hot buffer gets one at staging
+    # completion; admission charges it (request_slot_reserve). In C4 rows.
+    _paged_buffer_rows = (0, 0)  # (device_buffer_size, padded_buffer_size)
+
     @property
     def has_window_pool(self) -> bool:
         # Wraps an SWA allocator and exposes its full interface.
@@ -912,6 +918,10 @@ class DeepSeekV4HiSparseTokenToKVPoolAllocator(HiSparseAllocatorBase):
                 torch.tensor([-1], dtype=torch.int64, device=self.device),
             ]
         )
+        # Paged residency (SGLANG_HISPARSE_PAGED): the C4 pool's address range,
+        # mapped once (no band); the coordinator becomes the reclaimer.
+        self._hs_el = getattr(self.hisparse_kvcache, "_hs_el", None)
+        self._reclaimer = None
 
         self.need_sort = logical_attn_allocator.need_sort
         self.free_pages = None
@@ -975,11 +985,51 @@ class DeepSeekV4HiSparseTokenToKVPoolAllocator(HiSparseAllocatorBase):
         """What the token pool can serve now: its full-attention side."""
         return self.full_available_size()
 
+    def _hs_device_free_rows(self) -> int:
+        """Free C4 device rows, with those that moving resident pages to host would free."""
+        free = self.hisparse_attn_allocator.available_size()
+        if self._reclaimer is not None:
+            free += self._reclaimer.reclaimable_slots()
+        return free
+
     def full_available_size(self):
         return min(
             self.logical_attn_allocator.full_available_size(),
-            self.hisparse_attn_allocator.available_size() * self.compress_ratio,
+            self._hs_device_free_rows() * self.compress_ratio,
         )
+
+    def available_size(self) -> int:
+        return min(
+            self.logical_attn_allocator.available_size(),
+            self._hs_device_free_rows() * self.compress_ratio,
+        )
+
+    def holds_request_tokens(self) -> bool:
+        """Whether a request holds logical slots, which it gives back when it ends."""
+        return self.logical_attn_allocator.full_available_size() < self.size_full
+
+    def configure_paged_buffer(
+        self, *, device_buffer_size: int, padded_buffer_size: int
+    ) -> None:
+        """Paged residency: the hot buffer a prompt of up to device_buffer_size C4
+        rows takes at staging completion (padded_buffer_size rows)."""
+        self._paged_buffer_rows = (device_buffer_size, padded_buffer_size)
+
+    def request_slot_reserve(
+        self, *, has_req_pool_slot: bool, prefill_tokens: int = 0
+    ) -> int:
+        """Paged residency: a prompt that stays buffered gets its whole hot buffer
+        when its staging completes; the rows its prefill pages do not cover are
+        charged now, in tokens. A longer prompt keeps its prefill pages (resident)."""
+        buffer_rows, padded_rows = self._paged_buffer_rows
+        if self._reclaimer is None or has_req_pool_slot or not padded_rows:
+            return 0
+        prefill_rows = prefill_tokens // self.compress_ratio
+        if prefill_rows > buffer_rows:
+            return 0
+        P = self.hisparse_page_size
+        paged_prefill = -(-prefill_rows // P) * P
+        return max(padded_rows - paged_prefill, 0) * self.compress_ratio
 
     def swa_available_size(self):
         return self.logical_attn_allocator.swa_available_size()
@@ -1086,6 +1136,14 @@ class DeepSeekV4HiSparseTokenToKVPoolAllocator(HiSparseAllocatorBase):
         ):
             return None
         if (
+            self._reclaimer is not None  # move resident pages to host to make room
+            and num_new_pages_hisparse
+            > self.hisparse_attn_allocator.available_size() // self.hisparse_page_size
+        ):
+            self._reclaimer.reclaim_device(
+                num_new_pages_hisparse * self.hisparse_page_size
+            )
+        if (
             num_new_pages_hisparse
             > self.hisparse_attn_allocator.available_size() // self.hisparse_page_size
         ):
@@ -1126,9 +1184,31 @@ class DeepSeekV4HiSparseTokenToKVPoolAllocator(HiSparseAllocatorBase):
         hisparse_indices = self.hisparse_kvcache.translate_loc_to_hisparse_device(
             compressed_indices
         )
-        hisparse_indices = hisparse_indices[hisparse_indices > 0]
+        # Pages on host hold no device frame: paging gives their host slots back.
+        hisparse_indices = self._hs_device_rows(hisparse_indices[hisparse_indices > 0])
         self.free_hisparse_indices(hisparse_indices)
         self.full_to_hisparse_device_index_mapping[compressed_indices] = 0
+
+    # Paged residency: no deferred frees; free() must clear the map at once (paging
+    # reads it to release, evict and redirect a request's pages).
+    def free_group_begin(self):
+        if self._reclaimer is not None:
+            return
+        super().free_group_begin()
+
+    def free_group_end(self):
+        if self._reclaimer is not None:
+            return
+        super().free_group_end()
+
+    def clear(self):
+        if self._reclaimer is not None:
+            self.release_ended_requests()
+            # their slots are in the rebuilt free list
+            self._reclaimer.forget_spare_scratch()
+        super().clear()
+        # row-cache scratch rows stay reserved across a cache flush
+        self._hs_drop_reserved_pages()
 
     def free_hisparse(self, free_indices: torch.Tensor):
         compressed_indices = (
