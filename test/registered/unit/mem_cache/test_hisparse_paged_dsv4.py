@@ -186,6 +186,16 @@ class TestPagedC4Pool(_PoolCase):
         )
         self.assertEqual(el["dev_max_page"], c4.size // C4)
 
+    def test_resident_layers_stay_out_of_the_range(self):
+        # Resident layer 3 keeps its own full-size pool; the range, its pointers and
+        # the paging groups cover the two offloaded layers only.
+        pool = self._paged_pool(resident="3,")
+        c4 = pool.c4_kv_pool
+        self.assertEqual(c4._hs_va.layer_num, 2)
+        self.assertEqual(len(c4.hs_layer_ptrs()), 2)
+        self.assertFalse(hasattr(pool.c4_resident_kv_pool, "_hs_va"))
+        self.assertEqual(len({pool.index_layer_id(l) for l in (1, 3, 5)}), 3)
+
     def test_paged_off_builds_the_plain_pool(self):
         with mock.patch.dict(os.environ, {"SGLANG_HISPARSE_PAGED": ""}):
             pool = _pool()

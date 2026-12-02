@@ -954,6 +954,8 @@ class C4IndexerBackendMixin:
             hisparse_decode
             and hisparse_coordinator.enable_resident
             and get_capture_attention_variant() == HISPARSE_RESIDENT
+            and c4_indexer.layer_id
+            not in getattr(token_to_kv_pool, "c4_resident_layer_ids", ())
         )
         if hisparse_resident_graph:
             topk_page_table = hisparse_coordinator.resident_page_table_for(
@@ -1140,10 +1142,8 @@ class C4IndexerBackendMixin:
             else:
                 run_paged_indexer(all_rows, deep_gemm_metadata)
 
-        if (
-            hisparse_coordinator is not None
-            and c4_indexer.layer_id
-            in getattr(token_to_kv_pool, "c4_resident_layer_ids", ())
+        if hisparse_coordinator is not None and c4_indexer.layer_id in getattr(
+            token_to_kv_pool, "c4_resident_layer_ids", ()
         ):
             # Resident ratio-4 layer: the page indices already address its full-size
             # pool. flash_mla C4 attention requires int32 page indices.
@@ -1179,10 +1179,12 @@ class C4IndexerBackendMixin:
                 )
 
         if capture_enabled:
-            # The indexer-pool layer index: resident ratio-4 layers number their
-            # KV pool from 0 like the offloaded ones, so compress_layer_id collides.
+            # The layer's rank among the ratio-4 layers in model order: resident
+            # ratio-4 layers number their KV pool from 0 like the offloaded ones,
+            # so compress_layer_id collides, and the indexer-pool index reorders.
             indexer_capturer.capture(
-                token_to_kv_pool.index_layer_id(c4_indexer.layer_id), raw_indices
+                token_to_kv_pool.indexer_capture_layer_id(c4_indexer.layer_id),
+                raw_indices,
             )
 
 

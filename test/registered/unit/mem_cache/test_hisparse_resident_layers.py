@@ -97,18 +97,24 @@ class TestHiSparseResidentLayers(CustomTestCase):
         self.assertEqual(items[3].compress_layer_id, 0)
         self.assertIs(items[1].compress_kv_pool, hot)
         self.assertIs(items[5].compress_kv_pool, hot)
-        self.assertEqual((items[1].compress_layer_id, items[5].compress_layer_id), (0, 1))
+        self.assertEqual(
+            (items[1].compress_layer_id, items[5].compress_layer_id), (0, 1)
+        )
         # Reads of a resident layer reach its own buffer, not a hot-pool layer.
         self.assertEqual(
-            pool.get_extra_key_buffer(3).data_ptr(), resident.get_key_buffer(0).data_ptr()
+            pool.get_extra_key_buffer(3).data_ptr(),
+            resident.get_key_buffer(0).data_ptr(),
         )
         self.assertEqual(
             pool.get_extra_key_buffer(5).data_ptr(), hot.get_key_buffer(1).data_ptr()
         )
         self.assertNotEqual(
-            pool.get_extra_key_buffer(3).data_ptr(), pool.get_extra_key_buffer(1).data_ptr()
+            pool.get_extra_key_buffer(3).data_ptr(),
+            pool.get_extra_key_buffer(1).data_ptr(),
         )
-        self.assertEqual(pool.get_extra_key_page_size(3), pool.get_extra_key_page_size(1))
+        self.assertEqual(
+            pool.get_extra_key_page_size(3), pool.get_extra_key_page_size(1)
+        )
 
     def test_resident_layer_has_index_keys_of_its_own(self):
         # Resident layer 3 and offloaded layer 1 both have compress_layer_id 0; their
@@ -117,6 +123,10 @@ class TestHiSparseResidentLayers(CustomTestCase):
             pool = _pool()
         self.assertEqual(pool.index_pools[4].layer_num, 3)
         self.assertEqual([pool.index_layer_id(l) for l in (1, 3, 5)], [0, 2, 1])
+        # The top-k capture keeps the model's ratio-4 layer order.
+        self.assertEqual(
+            [pool.indexer_capture_layer_id(l) for l in (1, 3, 5)], [0, 1, 2]
+        )
         ptrs = {l: pool.get_index_k_with_scale_buffer(l).data_ptr() for l in (1, 3, 5)}
         self.assertEqual(len(set(ptrs.values())), 3)
 
@@ -124,6 +134,10 @@ class TestHiSparseResidentLayers(CustomTestCase):
             pool = _pool()
         self.assertEqual(
             [pool.index_layer_id(l) for l in (1, 3, 5)],
+            [pool.layer_mapping[l].compress_layer_id for l in (1, 3, 5)],
+        )
+        self.assertEqual(
+            [pool.indexer_capture_layer_id(l) for l in (1, 3, 5)],
             [pool.layer_mapping[l].compress_layer_id for l in (1, 3, 5)],
         )
 

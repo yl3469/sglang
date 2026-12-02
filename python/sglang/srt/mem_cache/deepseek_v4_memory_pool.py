@@ -2267,6 +2267,10 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         # for resident ratio-4 layers: their KV pool numbers them from 0, but they
         # share the ratio-4 indexer pool with the offloaded layers and follow them.
         self._index_layer_id: List[Optional[int]] = [None] * total_L
+        # A ratio-4 layer's rank among the stage's ratio-4 layers in model order,
+        # resident or offloaded: the indexer top-k capturer's layer slot.
+        self._c4_capture_slot: List[Optional[int]] = [None] * total_L
+        c4_rank = 0
         resident_ids = getattr(self, "c4_resident_layer_ids", ())
         num_c4_offloaded = sum(
             1
@@ -2278,6 +2282,9 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             ratio = self.compression_ratios[idx]
             if ratio not in layer_counts:
                 raise ValueError(f"Unsupported compression ratio: {ratio}")
+            if ratio == 4:
+                self._c4_capture_slot[idx] = c4_rank
+                c4_rank += 1
             if ratio in (1, 2):
                 sources = self.sources_by_ratio[ratio]
                 compress_layer_id = sources.index(self.source_layer_of(idx))
@@ -2519,6 +2526,15 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             return index_ids[layer_id]
         return self.layer_mapping[layer_id].compress_layer_id
 
+    def indexer_capture_layer_id(self, layer_id: int) -> int:
+        """The ratio-4 layer's slot in the indexer top-k capture: its rank among
+        the stage's ratio-4 layers in model order (the indexer-pool index puts
+        resident layers after the offloaded ones)."""
+        slots = getattr(self, "_c4_capture_slot", None)
+        if slots is not None and slots[layer_id] is not None:
+            return slots[layer_id]
+        return self.layer_mapping[layer_id].compress_layer_id
+
     def _index_layer(self, layer_id: int) -> Tuple[int, int]:
         """(compress ratio, indexer-pool layer index) of a layer."""
         return self.layer_mapping[layer_id].compress_ratio, self.index_layer_id(
@@ -2549,9 +2565,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         packed int32 [n]), the input layout of quantize_fp4_indexer_tensor."""
         self.wait_layer_transfer(layer_id)
         compress_ratio, index_layer = self._index_layer(layer_id)
-        return self._indexer_pool(compress_ratio).get_index_k_fp4(
-            index_layer, slots
-        )
+        return self._indexer_pool(compress_ratio).get_index_k_fp4(index_layer, slots)
 
     def get_index_k_page_size(self, compress_ratio: int = 4) -> int:
         return self._indexer_pool(compress_ratio).page_size
