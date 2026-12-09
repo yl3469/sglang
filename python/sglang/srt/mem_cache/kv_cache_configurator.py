@@ -56,7 +56,10 @@ from sglang.srt.mem_cache.allocator import (
     PagedTokenToKVPoolAllocator,
     TokenToKVPoolAllocator,
 )
-from sglang.srt.mem_cache.allocator.hipage import HiPageTokenToKVPoolAllocator
+from sglang.srt.mem_cache.allocator.hipage import (
+    HiPageDSV4TokenToKVPoolAllocator,
+    HiPageTokenToKVPoolAllocator,
+)
 from sglang.srt.mem_cache.allocator.hisparse import (
     DeepSeekV4HiSparseTokenToKVPoolAllocator,
     HiSparseTokenToKVPoolAllocator,
@@ -3342,9 +3345,12 @@ class KVCacheConfigurator:
 
             if get_memory().enable_hisparse and is_compressed_kv_model:
                 assert self.is_hybrid_swa, "DeepSeek V4 HiSparse requires SWA mode."
-                token_to_kv_pool_allocator = DeepSeekV4HiSparseTokenToKVPoolAllocator(
-                    token_to_kv_pool_allocator
+                allocator_cls = (
+                    HiPageDSV4TokenToKVPoolAllocator
+                    if envs.SGLANG_HISPARSE_PAGED.get()
+                    else DeepSeekV4HiSparseTokenToKVPoolAllocator
                 )
+                token_to_kv_pool_allocator = allocator_cls(token_to_kv_pool_allocator)
 
             # DSV4-NPU: wire allocator back-ref into req_to_token_pool so its
             # free(req) can release c4/c128 pool pages alongside the slot.

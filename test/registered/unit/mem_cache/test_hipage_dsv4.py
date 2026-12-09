@@ -16,6 +16,14 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.managers import hipage_coordinator as hc
+from sglang.srt.managers import hisparse_coordinator as base_coordinator
+from sglang.srt.managers.hipage_coordinator import (
+    HiPageDSV4Coordinator,
+    _HiPageDSV4Host,
+)
+from sglang.srt.mem_cache.allocator.hipage import HiPageDSV4TokenToKVPoolAllocator
+from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DeepSeekV4TokenToKVPool,
     HiSparseC4DevicePool,
@@ -202,6 +210,370 @@ class TestPagedC4Pool(_PoolCase):
                 global_page_size=PAGE,
                 hs_host_rows=1088,
             )
+
+    def test_host_pool_over_the_range(self):
+        pool = self._paged_pool()
+        c4 = pool.c4_kv_pool
+        host = _HiPageDSV4Host(
+            pool_name="dsv4_hisparse_c4",
+            device_buffers=c4.kv_buffer,
+            item_bytes=c4.bytes_per_page_padded,
+            num_host_pages=c4._hs_va.host_rows // C4,
+            slot_page_size=C4,
+            layout="layer_first",
+            pin_memory=False,
+            hs_device_pool=c4,
+        )
+        self.assertEqual(host.size, c4._hs_va.host_rows)
+        self.assertEqual(
+            [b.data_ptr() for b in host.kv_buffer],
+            [int(p) for p in host.data_ptrs.numpy()],
+        )
+        self.assertEqual(
+            host.kv_buffer[0].data_ptr(),
+            c4.get_key_buffer(0)[c4._hs_va.h0 // C4].data_ptr(),
+        )
+        slots = host.alloc(70)  # whole pages
+        self.assertEqual(slots.numel(), 2 * C4)
+        self.assertEqual(host.available_size(), host.size - 2 * C4)
+        host.free(slots)
+        self.assertEqual(host.available_size(), host.size)
+
+
+class _Reclaimer:
+    """The coordinator as the allocator sees it under paged residency."""
+
+    def __init__(self, allocator, reclaimable=0):
+        self.allocator = allocator
+        self.reclaimable = reclaimable
+        self.reclaims = []
+        self.drains = 0
+        self.forgot = 0
+
+    def reclaimable_slots(self):
+        return self.reclaimable
+
+    def reclaim_device(self, need_slots):
+        # Moving resident pages to host frees their frames.
+        self.reclaims.append(need_slots)
+        dev = self.allocator.hisparse_attn_allocator
+        dev.free(self.allocator.taken[:need_slots])
+        self.allocator.taken = self.allocator.taken[need_slots:]
+        return True
+
+    def run_deferred_releases(self, block=False):
+        self.drains += 1
+
+    def forget_spare_scratch(self):
+        self.forgot += 1
+
+
+class TestPagedDSV4Allocator(_PoolCase):
+    def _allocator(self):
+        pool = self._paged_pool()
+        logical = PagedTokenToKVPoolAllocator(
+            PAGE * 16, PAGE, pool.dtype, "cpu", pool, need_sort=False
+        )
+        # (the SWA allocator V4 runs with reports its full-attention side so)
+        logical.full_available_size = logical.available_size
+        allocator = HiPageDSV4TokenToKVPoolAllocator(logical)
+        # CPU tensors: the allocators' native paths, also where Triton runs on GPUs
+        logical.use_triton_kernels = False
+        allocator.hisparse_attn_allocator.use_triton_kernels = False
+        self.assertIs(allocator._hs_el, pool.c4_kv_pool._hs_el)
+        allocator.host_row0 = pool.c4_kv_pool._hs_va.h0
+        return allocator
+
+    def _one_page_request(self, allocator):
+        locs = allocator.logical_attn_allocator.alloc(PAGE)
+        compressed = allocator.hisparse_kvcache.translate_loc_from_full_to_compressed(
+            locs
+        )
+        slots = allocator.hisparse_attn_allocator.alloc(len(compressed))
+        allocator.full_to_hisparse_device_index_mapping[compressed] = slots
+        return locs, compressed
+
+    def test_a_page_on_host_frees_no_frame(self):
+        allocator = self._allocator()
+        allocator.set_reclaimer(_Reclaimer(allocator))
+        locs, compressed = self._one_page_request(allocator)
+        dev = allocator.hisparse_attn_allocator
+        free = dev.available_size()
+        # The page left the device pool: its frame is free, the map names host rows.
+        dev.free(allocator.full_to_hisparse_device_index_mapping[compressed])
+        allocator.full_to_hisparse_device_index_mapping[compressed] = (
+            allocator.host_row0 + torch.arange(C4)
+        )
+        allocator.free_group_begin()  # no deferred frees under paged residency
+        allocator.free(locs)
+        self.assertFalse(
+            allocator.full_to_hisparse_device_index_mapping[compressed].any()
+        )
+        allocator.free_group_end()
+        self.assertEqual(dev.available_size(), free + C4)
+
+    def test_admission_counts_rows_that_can_move_to_host(self):
+        allocator = self._allocator()
+        rows = allocator.hisparse_attn_allocator.available_size()
+        before = allocator.full_available_size()
+        allocator.set_reclaimer(_Reclaimer(allocator, reclaimable=2 * C4))
+        self.assertEqual(
+            allocator.full_available_size(),
+            min(
+                allocator.logical_attn_allocator.full_available_size(),
+                (rows + 2 * C4) * 4,
+            ),
+        )
+        self.assertGreater(allocator.full_available_size(), before)
+        self.assertEqual(allocator.available_size(), allocator.full_available_size())
+
+    def test_a_short_prefill_reclaims_its_ratio_four_rows(self):
+        allocator = self._allocator()
+        reclaimer = _Reclaimer(allocator)
+        allocator.set_reclaimer(reclaimer)
+        dev = allocator.hisparse_attn_allocator
+        allocator.taken = dev.alloc(dev.available_size())  # every frame holds a page
+        locs = allocator.alloc_extend(
+            prefix_lens=torch.tensor([0]),
+            prefix_lens_cpu=torch.tensor([0]),
+            seq_lens=torch.tensor([PAGE]),
+            seq_lens_cpu=torch.tensor([PAGE]),
+            last_loc=torch.tensor([-1]),
+            extend_num_tokens=PAGE,
+        )
+        self.assertEqual(reclaimer.reclaims, [C4])  # one ratio-4 page, in rows
+        self.assertIsNotNone(locs)
+        compressed = allocator.hisparse_kvcache.translate_loc_from_full_to_compressed(
+            locs
+        )
+        self.assertTrue(
+            bool(
+                (allocator.full_to_hisparse_device_index_mapping[compressed] > 0).all()
+            )
+        )
+
+    def test_a_buffered_prompt_is_charged_its_hot_buffer(self):
+        allocator = self._allocator()
+        allocator.configure_paged_buffer(device_buffer_size=128, padded_buffer_size=192)
+
+        def reserve(tokens, has_slot=False):
+            return allocator.request_slot_reserve(
+                has_req_pool_slot=has_slot, prefill_tokens=tokens
+            )
+
+        self.assertEqual(reserve(300), 0)  # paging off: no reclaimer
+        allocator.set_reclaimer(_Reclaimer(allocator))
+        # 75 rows on two prefill pages; the buffer adds one page of rows.
+        self.assertEqual(reserve(300), (192 - 128) * 4)
+        self.assertEqual(reserve(4), (192 - 64) * 4)
+        self.assertEqual(reserve(300, has_slot=True), 0)
+        self.assertEqual(reserve(1000), 0)  # 250 rows: resident, keeps its pages
+
+    def test_a_buffered_prompt_holds_its_hot_buffer_rows(self):
+        allocator = self._allocator()
+        allocator.configure_paged_buffer(device_buffer_size=128, padded_buffer_size=192)
+        reclaimer = _Reclaimer(allocator)
+        allocator.set_reclaimer(reclaimer)
+        dev = allocator.hisparse_attn_allocator
+        free = dev.available_size()
+        admit = allocator.available_size()
+        # 75 rows on two prefill pages: the buffer adds one page, held now.
+        slots = allocator.alloc_buffer_extra(300)
+        self.assertEqual(slots.numel(), 192 - 128)
+        self.assertEqual(dev.available_size(), free - (192 - 128))
+        # A later admission no longer sees the held rows.
+        self.assertEqual(allocator.available_size(), admit - (192 - 128) * 4)
+        self.assertEqual(allocator.alloc_buffer_extra(1000).numel(), 0)  # resident
+        allocator.free_buffer_extra(slots)
+        self.assertEqual(dev.available_size(), free)
+        # Short of rows: resident pages move to host for them.
+        allocator.taken = dev.alloc(dev.available_size())
+        slots = allocator.alloc_buffer_extra(300)
+        self.assertEqual(reclaimer.reclaims, [192 - 128])
+        self.assertEqual(slots.numel(), 192 - 128)
+        # Nothing left to move: the hold does not fit.
+        reclaimer.reclaim_device = lambda need: False
+        self.assertIsNone(allocator.alloc_buffer_extra(300))
+
+    def test_clear_keeps_the_reserved_pages(self):
+        allocator = self._allocator()
+        reclaimer = _Reclaimer(allocator)
+        allocator.set_reclaimer(reclaimer)
+        scratch = allocator.hs_alloc_below(C4, allocator._hs_el["k_min"] + C4)
+        allocator.hs_keep_reserved(scratch)
+        allocator.clear()
+        self.assertEqual((reclaimer.drains, reclaimer.forgot), (1, 1))
+        page = int(scratch[0]) // C4
+        self.assertNotIn(page, allocator.hisparse_attn_allocator.free_pages.tolist())
+
+
+class TestPagedDSV4BufferHold(_PoolCase):
+    """A buffered prompt's hot-buffer rows are held from its request slot on, so
+    requests admitted before its staging completes cannot take them."""
+
+    _allocator = TestPagedDSV4Allocator._allocator
+
+    def test_buffer_rows_held_from_the_request_slot_to_staging(self):
+        # Short prompts only, so nothing is resident and nothing can be reclaimed.
+        allocator = self._allocator()
+        allocator.configure_paged_buffer(device_buffer_size=128, padded_buffer_size=192)
+        allocator.set_reclaimer(_Reclaimer(allocator))
+        dev = allocator.hisparse_attn_allocator
+        coordinator = object.__new__(HiPageDSV4Coordinator)
+        coordinator.page_size = C4
+        coordinator.compress_ratio = 4
+        coordinator.device_buffer_size = 128
+        coordinator.padded_buffer_size = 192
+        coordinator.enable_resident = True
+        coordinator.is_dsv4_hisparse = True
+        coordinator.hs_short_resident = False
+        coordinator.token_to_kv_pool_allocator = allocator
+
+        def no_reclaim(need):
+            raise AssertionError("nothing is resident")
+
+        coordinator.reclaim_device = no_reclaim
+
+        def req(rid, tokens):
+            return SimpleNamespace(
+                rid=f"r{rid}",
+                kv=SimpleNamespace(req_pool_idx=rid, kv_allocated_len=tokens),
+                full_untruncated_fill_ids=[0] * tokens,
+                extend_end=tokens,
+                hisparse_staging=True,
+            )
+
+        a, long_req = req(1, 300), req(2, 1000)
+        free = dev.available_size()
+        coordinator.reserve_buffered_host_rows([a, long_req])
+        coordinator.reserve_buffered_host_rows([a])  # a later chunk: held once
+        self.assertEqual(set(coordinator._recv_buffer_hold), {1})
+        self.assertEqual(dev.available_size(), free - (192 - 128))
+        # Requests admitted before a's staging completes take every free row.
+        dev.alloc(dev.available_size())
+
+        built = []
+        coordinator.alloc_device_buffer = lambda r: built.append(
+            (r.rid, dev.available_size())
+        )
+        coordinator._can_stay_resident = lambda r: False
+        coordinator.run_deferred_releases = lambda: None
+        coordinator.tp_world_size = 1
+        coordinator._skip_first_backup = {}
+        done = SimpleNamespace(query=lambda: True)
+
+        class _Queue(list):
+            def items(self):
+                return list(self)
+
+        coordinator.ack_staging_queue = _Queue([(None, done, a)])
+        with mock.patch.object(base_coordinator, "move", lambda items, dst: None):
+            ready = coordinator.move_ready_reqs([])
+        self.assertEqual(ready, [a])
+        self.assertEqual(built, [("r1", 192 - 128)])  # its held rows, given back
+        self.assertFalse(coordinator._recv_buffer_hold)
+
+
+class TestPagedDSV4Coordinator(CustomTestCase):
+    def test_the_coordinator_follows_the_switch_and_the_allocator(self):
+        dsv4 = object.__new__(HiPageDSV4TokenToKVPoolAllocator)
+        with mock.patch.dict(os.environ, {"SGLANG_HISPARSE_PAGED": "1"}):
+            self.assertIs(hc.hisparse_coordinator_cls(dsv4), HiPageDSV4Coordinator)
+            self.assertIs(hc.hisparse_coordinator_cls(object()), hc.HiPageCoordinator)
+        with mock.patch.dict(os.environ, {"SGLANG_HISPARSE_PAGED": ""}):
+            self.assertIs(
+                hc.hisparse_coordinator_cls(dsv4), base_coordinator.HiSparseCoordinator
+            )
+
+    def _coordinator(self, free_rows=0):
+        coordinator = object.__new__(HiPageDSV4Coordinator)
+        coordinator.page_size = C4
+        coordinator.compress_ratio = 4
+        coordinator.padded_buffer_size = 192
+        reclaims = []
+        free = [free_rows]
+        coordinator.token_to_kv_pool_allocator = SimpleNamespace(
+            hisparse_attn_allocator=SimpleNamespace(available_size=lambda: free[0])
+        )
+
+        def reclaim_device(need):
+            reclaims.append(need)
+            free[0] += 64
+            return True
+
+        coordinator.reclaim_device = reclaim_device
+        return coordinator, reclaims
+
+    def test_a_buffered_arrival_reclaims_its_buffer_shortfall(self):
+        coordinator, reclaims = self._coordinator()
+        req = SimpleNamespace(rid="r", extend_end=300)  # 75 rows on two pages
+        coordinator._reclaim_for_buffer(req)
+        self.assertEqual(reclaims, [192 - 128])
+        coordinator, reclaims = self._coordinator(free_rows=64)
+        coordinator._reclaim_for_buffer(req)
+        self.assertEqual(reclaims, [])
+        coordinator, reclaims = self._coordinator()
+        with self.assertRaisesRegex(RuntimeError, "no room for the hot buffer"):
+            coordinator._reclaim_for_buffer(SimpleNamespace(rid="r", extend_end=4))
+
+    def test_resident_decode_takes_a_row_every_fourth_token(self):
+        rid, rows0 = 1, 4 * C4  # a resident request with four whole pages of rows
+        coordinator = object.__new__(HiPageDSV4Coordinator)
+        coordinator.compress_ratio = 4
+        coordinator.page_size = C4
+        coordinator.device_buffer_size = 128
+        coordinator.enable_resident = True
+        coordinator._resident = {rid: object()}
+        coordinator._gpu_rows = lambda rows: torch.tensor(rows, dtype=torch.int64)
+        coordinator.reclaim_device = lambda need: True
+        req_to_token = torch.zeros((2, 8 * PAGE), dtype=torch.int32)
+        req_to_token[rid] = torch.arange(8 * PAGE, 16 * PAGE)  # logical pages 8..15
+        coordinator.req_to_token_pool = SimpleNamespace(req_to_token=req_to_token)
+        base = 8 * PAGE // 4  # the request's first logical ratio-4 row
+        mapping = torch.zeros(16 * PAGE // 4 + 1, dtype=torch.int64)
+        dev = PagedTokenToKVPoolAllocator(
+            32 * C4, C4, torch.uint8, "cpu", None, need_sort=False
+        )
+        dev.use_triton_kernels = False  # CPU tensors
+        first = dev.alloc(rows0)  # the prefill's rows, page-aligned
+        mapping[base : base + rows0] = first
+        coordinator.token_to_kv_pool_allocator = SimpleNamespace(
+            hisparse_attn_allocator=dev,
+            full_to_hisparse_device_index_mapping=mapping,
+            get_last_loc_compressed=lambda locs: (locs - 3) // 4,
+        )
+        coordinator.mem_pool_device = SimpleNamespace(
+            full_to_hisparse_device_index_mapping=mapping
+        )
+        coordinator.req_to_device_buffer = torch.zeros((2, 192), dtype=torch.int64)
+        coordinator.req_device_buffer_token_locs = torch.full(
+            (3, 2, 192), -1, dtype=torch.int32
+        )
+        new_rows = []
+        for seq in range(4 * rows0 + 1, 4 * rows0 + 9):
+            before = dev.available_size()
+            mapped = coordinator._map_resident_batch(
+                torch.tensor([seq]),
+                req_to_token[rid, seq - 1 : seq].long(),
+                torch.tensor([rid]),
+                torch.tensor([seq]),
+                torch.tensor([rid]),
+            )
+            self.assertTrue(mapped)  # every batch: nothing is left to the buffer path
+            took = before - dev.available_size()
+            if seq % 4:
+                self.assertEqual(took, 0)
+                continue
+            row = seq // 4 - 1
+            new_rows.append(int(mapping[base + row]))
+            self.assertEqual(took, C4 if row % C4 == 0 else 0)
+        # Row 256 opens a fresh page; row 257 follows it in that page.
+        self.assertEqual(len(new_rows), 2)
+        self.assertEqual(new_rows[0] % C4, 0)
+        self.assertNotIn(new_rows[0] // C4, (first // C4).tolist())
+        self.assertEqual(new_rows[1], new_rows[0] + 1)
+        # A resident request has no buffer: its reserved column is left alone.
+        self.assertTrue(bool((coordinator.req_device_buffer_token_locs == -1).all()))
 
 
 if __name__ == "__main__":

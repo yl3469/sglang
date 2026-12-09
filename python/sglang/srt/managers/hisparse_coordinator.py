@@ -604,13 +604,14 @@ class HiSparseCoordinator:
                 + page_size
                 - 1
             ) // page_size
-            self.mem_pool_host = DeepSeekV4PagedHostPool(
+            host_cls, host_kwargs = self._dsv4_host_pool(num_host_pages)
+            self.mem_pool_host = host_cls(
                 pool_name="dsv4_hisparse_c4",
                 device_buffers=self.mem_pool_device.kv_buffer,
                 item_bytes=self.mem_pool_device.bytes_per_page_padded,
-                num_host_pages=num_host_pages,
                 slot_page_size=page_size,
                 layout="layer_first",
+                **host_kwargs,
             )
             self.item_size_bytes = (
                 self.mem_pool_device.kv_cache_total_dim
@@ -775,6 +776,11 @@ class HiSparseCoordinator:
     def _mla_host_pool(self, host_to_device_ratio: int) -> Tuple[type, dict]:
         """The MLA host pool's class and the arguments a subclass changes."""
         return MLATokenToKVPoolHost, dict(host_to_device_ratio=host_to_device_ratio)
+
+    def _dsv4_host_pool(self, num_host_pages: int) -> Tuple[type, dict]:
+        """The DeepSeek-V4 ratio-4 host pool's class and the arguments a subclass
+        changes."""
+        return DeepSeekV4PagedHostPool, dict(num_host_pages=num_host_pages)
 
     def defer_release(self, req: Req, release: Callable[[], None]) -> bool:
         """Whether the coordinator runs `release` itself, later. False: the
@@ -1171,8 +1177,9 @@ class HiSparseCoordinator:
         seq_lens_cpu: torch.Tensor,
         req_pool_indices_cpu: torch.Tensor,
     ) -> bool:
-        """Whether a subclass mapped the new tokens of a batch none of whose
-        requests has a hot buffer."""
+        """Whether a subclass mapped the batch's new tokens itself (a batch none
+        of whose requests has a hot buffer; on DeepSeek-V4 any batch of a
+        subclass that keeps requests out of the hot buffers)."""
         return False
 
     def map_last_loc_to_buffer(
@@ -1187,15 +1194,15 @@ class HiSparseCoordinator:
             seq_lens, req_pool_indices, seq_lens_cpu, req_pool_indices_cpu
         )
 
+        if self._map_resident_batch(
+            seq_lens,
+            out_cache_loc,
+            req_pool_indices,
+            seq_lens_cpu,
+            req_pool_indices_cpu,
+        ):
+            return
         if not self.is_dsv4_hisparse:
-            if self._map_resident_batch(
-                seq_lens,
-                out_cache_loc,
-                req_pool_indices,
-                seq_lens_cpu,
-                req_pool_indices_cpu,
-            ):
-                return
             # Grow device buffers if needed and resolve the latest-token slot.
             reserved_buffer_loc = self._grow_device_buffers(
                 seq_lens, req_pool_indices, seq_lens_cpu, req_pool_indices_cpu

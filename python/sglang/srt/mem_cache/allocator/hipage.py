@@ -5,7 +5,11 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from sglang.srt.mem_cache.allocator.hisparse import HiSparseTokenToKVPoolAllocator
+from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
+from sglang.srt.mem_cache.allocator.hisparse import (
+    DeepSeekV4HiSparseTokenToKVPoolAllocator,
+    HiSparseTokenToKVPoolAllocator,
+)
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.hisparse_memory_pool import (
     HiSparseDSATokenToKVPool,
@@ -18,7 +22,98 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.memory_pool import MiniMaxSparseKVPool
 
 
-class HiPageTokenToKVPoolAllocator(HiSparseTokenToKVPoolAllocator):
+class HiPageAllocatorMixin:
+    """What HiPage's paging needs of a HiSparse allocator, whatever pool it pairs
+    with: the coordinator as reclaimer, page allocation below or above a row,
+    reserved pages, frees of whole pages. Device rows and pages here are the
+    HiSparse pool's (hisparse_page_size)."""
+
+    _reclaimer = None  # (class default for allocators built without __init__)
+    _hs_el = None  # (class default) the pool's mapped ranges and their limits
+    host_row0 = None  # map entries at or above this row index name host rows
+
+    def set_reclaimer(self, reclaimer) -> None:
+        self._reclaimer = reclaimer
+
+    def hs_logical_rows(self) -> int:
+        """Logical rows the map covers (its padding page included, its trailing -1 not)."""
+        return int(self.full_to_hisparse_device_index_mapping.numel()) - 1
+
+    def hs_alloc_below(self, need_size: int, max_slot: int):
+        """need_size slots from pages entirely below max_slot (None if there are not enough)."""
+        alloc = self.hisparse_attn_allocator
+        P = self.hisparse_page_size
+        n = need_size // P
+        alloc.merge_and_sort_free()
+        el = self._hs_el
+        if el is not None and el["pinned"] and max_slot // P > el["dev_max_page"]:
+            # No band: every free page lies below; the mask would read back,
+            # which waits for the batch in flight.
+            if len(alloc.free_pages) < n:
+                return None
+            take = alloc.free_pages[:n]
+            alloc.free_pages = alloc.free_pages[n:]
+            return (take[:, None] * P + torch.arange(P, device=self.device)).reshape(-1)
+        ok = alloc.free_pages < (max_slot // P)
+        cand = alloc.free_pages[ok]
+        if len(cand) < n:
+            return None
+        take = cand[:n]
+        alloc.free_pages = torch.cat((cand[n:], alloc.free_pages[~ok]))
+        alloc.free_pages, _ = torch.sort(alloc.free_pages)
+        return (take[:, None] * P + torch.arange(P, device=self.device)).reshape(-1)
+
+    def hs_alloc_above(self, need_size: int, min_slot: int):
+        """need_size slots from pages entirely at or above min_slot (None if there are not enough)."""
+        alloc = self.hisparse_attn_allocator
+        P = self.hisparse_page_size
+        n = need_size // P
+        alloc.merge_and_sort_free()
+        ok = alloc.free_pages >= -(-min_slot // P)
+        cand = alloc.free_pages[ok]
+        if len(cand) < n:
+            return None
+        take = cand[:n]
+        alloc.free_pages, _ = torch.sort(torch.cat((alloc.free_pages[~ok], cand[n:])))
+        return (take[:, None] * P + torch.arange(P, device=self.device)).reshape(-1)
+
+    def free_device_pages(self, page_ids: torch.Tensor) -> None:
+        """Whole device pages, each once and none the padding sink: no mask and
+        no dedup, so nothing here reads back. In ascending order, as
+        free_hisparse_indices returns them: the order frames come back in
+        decides which frame a later page lands in."""
+        self.hisparse_attn_allocator.free_page_ids(torch.sort(page_ids).values)
+
+    def hs_keep_reserved(self, slots: torch.Tensor) -> None:
+        """Device slots taken for the server's lifetime (row-cache scratch rows): clear() must not hand them out."""
+        pages = torch.unique(slots.to(torch.int64) // self.hisparse_page_size)
+        prev = getattr(self, "_hs_reserved_pages", None)
+        self._hs_reserved_pages = (
+            pages if prev is None else torch.unique(torch.cat((prev, pages)))
+        )
+
+    def reuse_fences(self) -> list:
+        if self._reclaimer is None:
+            return []
+        return self._reclaimer.frame_reuse_fences()
+
+    def release_ended_requests(self) -> None:
+        if self._reclaimer is not None:
+            self._reclaimer.run_deferred_releases(block=True)
+
+    def _hs_drop_reserved_pages(self) -> None:
+        """After the device allocator was rebuilt: the reserved pages are not free."""
+        res = getattr(self, "_hs_reserved_pages", None)
+        if res is not None:
+            dev = self.hisparse_attn_allocator
+            dev.free_pages = dev.free_pages[
+                ~torch.isin(dev.free_pages, res.to(dev.free_pages.device))
+            ]
+
+
+class HiPageTokenToKVPoolAllocator(
+    HiPageAllocatorMixin, HiSparseTokenToKVPoolAllocator
+):
     """The HiSparse allocator over a HiPage pool's mapped ranges."""
 
     _reclaimer = None  # (class default for allocators built without __init__)
@@ -143,13 +238,6 @@ class HiPageTokenToKVPoolAllocator(HiSparseTokenToKVPoolAllocator):
                 requests, device_free=self._exclusive_device_free()
             )
         return fits
-
-    def set_reclaimer(self, reclaimer) -> None:
-        self._reclaimer = reclaimer
-
-    def hs_logical_rows(self) -> int:
-        """Logical rows the map covers (its padding page included, its trailing -1 not)."""
-        return int(self.full_to_hisparse_device_index_mapping.numel()) - 1
 
     def device_free_slots(self) -> int:
         return self._device_free()
@@ -306,44 +394,6 @@ class HiPageTokenToKVPoolAllocator(HiSparseTokenToKVPoolAllocator):
             el[key] = new_max
             self._hs_el_filter(alloc, new_max)
 
-    def hs_alloc_below(self, need_size: int, max_slot: int):
-        """need_size slots from pages entirely below max_slot (None if there are not enough)."""
-        alloc = self.hisparse_attn_allocator
-        P = self.page_size
-        n = need_size // P
-        alloc.merge_and_sort_free()
-        el = self._hs_el
-        if el is not None and el["pinned"] and max_slot // P > el["dev_max_page"]:
-            # No band: every free page lies below; the mask would read back,
-            # which waits for the batch in flight.
-            if len(alloc.free_pages) < n:
-                return None
-            take = alloc.free_pages[:n]
-            alloc.free_pages = alloc.free_pages[n:]
-            return (take[:, None] * P + torch.arange(P, device=self.device)).reshape(-1)
-        ok = alloc.free_pages < (max_slot // P)
-        cand = alloc.free_pages[ok]
-        if len(cand) < n:
-            return None
-        take = cand[:n]
-        alloc.free_pages = torch.cat((cand[n:], alloc.free_pages[~ok]))
-        alloc.free_pages, _ = torch.sort(alloc.free_pages)
-        return (take[:, None] * P + torch.arange(P, device=self.device)).reshape(-1)
-
-    def hs_alloc_above(self, need_size: int, min_slot: int):
-        """need_size slots from pages entirely at or above min_slot (None if there are not enough)."""
-        alloc = self.hisparse_attn_allocator
-        P = self.page_size
-        n = need_size // P
-        alloc.merge_and_sort_free()
-        ok = alloc.free_pages >= -(-min_slot // P)
-        cand = alloc.free_pages[ok]
-        if len(cand) < n:
-            return None
-        take = cand[:n]
-        alloc.free_pages, _ = torch.sort(torch.cat((alloc.free_pages[~ok], cand[n:])))
-        return (take[:, None] * P + torch.arange(P, device=self.device)).reshape(-1)
-
     def hs_copy_rows(self, src: torch.Tensor, dst: torch.Tensor) -> None:
         """copy device rows src -> dst in every layer."""
         for buf in self._kvcache.kv_buffer:
@@ -497,13 +547,6 @@ class HiPageTokenToKVPoolAllocator(HiSparseTokenToKVPoolAllocator):
         else:
             self._hs_el["dev_release_unfiltered"](pages)
 
-    def free_device_pages(self, page_ids: torch.Tensor) -> None:
-        """Whole device pages, each once and none the padding sink: no mask and
-        no dedup, so nothing here reads back. In ascending order, as
-        free_hisparse_indices returns them: the order frames come back in
-        decides which frame a later page lands in."""
-        self.hisparse_attn_allocator.free_page_ids(torch.sort(page_ids).values)
-
     def alloc_extend(
         self,
         prefix_lens: torch.Tensor,
@@ -578,8 +621,6 @@ class HiPageTokenToKVPoolAllocator(HiSparseTokenToKVPoolAllocator):
             self._reclaimer.hs_el_ensure_logical(len(seq_lens_cpu) + 1)
         return super().alloc_decode(seq_lens, seq_lens_cpu, last_loc)
 
-    host_row0 = None  # map entries at or above this row index name host rows
-
     def free_hisparse(self, free_indices: torch.Tensor):
         hisparse_indices = self._kvcache._translate_loc_to_hisparse_device(free_indices)
         hisparse_indices = hisparse_indices[hisparse_indices > 0]
@@ -588,36 +629,191 @@ class HiPageTokenToKVPoolAllocator(HiSparseTokenToKVPoolAllocator):
         self.free_hisparse_indices(hisparse_indices)
         self.full_to_hisparse_device_index_mapping[free_indices] = 0
 
-    def hs_keep_reserved(self, slots: torch.Tensor) -> None:
-        """Device slots taken for the server's lifetime (row-cache scratch rows): clear() must not hand them out."""
-        pages = torch.unique(slots.to(torch.int64) // self.page_size)
-        prev = getattr(self, "_hs_reserved_pages", None)
-        self._hs_reserved_pages = (
-            pages if prev is None else torch.unique(torch.cat((prev, pages)))
-        )
-
-    def reuse_fences(self) -> list:
-        if self._reclaimer is None:
-            return []
-        return self._reclaimer.frame_reuse_fences()
-
-    def release_ended_requests(self) -> None:
-        if self._reclaimer is not None:
-            self._reclaimer.run_deferred_releases(block=True)
-
     def clear(self):
         self.release_ended_requests()
         if self._reclaimer is not None:  # their slots are in the rebuilt free list
             self._reclaimer.forget_spare_scratch()
         super().clear()
-        res = getattr(self, "_hs_reserved_pages", None)
-        if res is not None:  # row-cache scratch rows stay reserved across a cache flush
-            dev = self.hisparse_attn_allocator
-            dev.free_pages = dev.free_pages[
-                ~torch.isin(dev.free_pages, res.to(dev.free_pages.device))
-            ]
+        # row-cache scratch rows stay reserved across a cache flush
+        self._hs_drop_reserved_pages()
         if self._hs_el is not None:  # only mapped pages are free
             self._hs_el_filter(
                 self.hisparse_attn_allocator, self._hs_el["dev_max_page"]
             )
             self._hs_el_filter(self.logical_attn_allocator, self._hs_el["log_max_page"])
+
+
+class HiPageDSV4TokenToKVPoolAllocator(
+    HiPageAllocatorMixin, DeepSeekV4HiSparseTokenToKVPoolAllocator
+):
+    """The DeepSeek-V4 HiSparse allocator over a HiPageC4DevicePool: its ratio-4
+    rows, mapped once (no band), with the coordinator as reclaimer."""
+
+    # A prompt no longer than the hot buffer gets one at staging completion;
+    # admission charges it (request_slot_reserve). In ratio-4 rows.
+    _paged_buffer_rows = (0, 0)  # (device_buffer_size, padded_buffer_size)
+
+    def __init__(self, logical_attn_allocator: BaseTokenToKVPoolAllocator):
+        super().__init__(logical_attn_allocator)
+        # The ratio-4 pool's address range, mapped once; the coordinator becomes
+        # the reclaimer.
+        self._hs_el = self.hisparse_kvcache._hs_el
+        self._reclaimer = None
+
+    def _hs_device_free_rows(self) -> int:
+        """Free ratio-4 device rows, with those that moving resident pages to host
+        would free."""
+        free = self.hisparse_attn_allocator.available_size()
+        if self._reclaimer is not None:
+            free += self._reclaimer.reclaimable_slots()
+        return free
+
+    def full_available_size(self):
+        return min(
+            self.logical_attn_allocator.full_available_size(),
+            self._hs_device_free_rows() * self.compress_ratio,
+        )
+
+    def available_size(self) -> int:
+        return min(
+            self.logical_attn_allocator.available_size(),
+            self._hs_device_free_rows() * self.compress_ratio,
+        )
+
+    def check_decode_capacity(
+        self, *, num_tokens: int, tree_cache, requests=None, spec_algorithm=None
+    ) -> bool:
+        kwargs = dict(
+            num_tokens=num_tokens,
+            tree_cache=tree_cache,
+            requests=requests,
+            spec_algorithm=spec_algorithm,
+        )
+        if super().check_decode_capacity(**kwargs):
+            return True
+        if self._reclaimer is None:
+            return False
+        # Ended requests may still hold their pages: take them before a retraction.
+        self._reclaimer.run_deferred_releases(block=True)
+        return super().check_decode_capacity(**kwargs)
+
+    def configure_paged_buffer(
+        self, *, device_buffer_size: int, padded_buffer_size: int
+    ) -> None:
+        """The hot buffer a prompt of up to device_buffer_size ratio-4 rows takes
+        at staging completion (padded_buffer_size rows)."""
+        self._paged_buffer_rows = (device_buffer_size, padded_buffer_size)
+
+    def request_slot_reserve(
+        self, *, has_req_pool_slot: bool, prefill_tokens: int = 0
+    ) -> int:
+        """A prompt that stays buffered gets its whole hot buffer when its staging
+        completes; the rows its prefill pages do not cover are charged now, in
+        tokens. A longer prompt keeps its prefill pages (resident)."""
+        buffer_rows, padded_rows = self._paged_buffer_rows
+        if self._reclaimer is None or has_req_pool_slot or not padded_rows:
+            return 0
+        prefill_rows = prefill_tokens // self.compress_ratio
+        if prefill_rows > buffer_rows:
+            return 0
+        P = self.hisparse_page_size
+        paged_prefill = -(-prefill_rows // P) * P
+        return max(padded_rows - paged_prefill, 0) * self.compress_ratio
+
+    def alloc_buffer_extra(self, prefill_tokens: int):
+        """The device rows the hot buffer of a prompt that stays buffered adds to
+        its prefill pages (`request_slot_reserve`'s charge), taken with its request
+        slot: requests admitted before its staging completes cannot take them.
+        Empty when it needs none, None when they do not fit."""
+        need = (
+            self.request_slot_reserve(
+                has_req_pool_slot=False, prefill_tokens=prefill_tokens
+            )
+            // self.compress_ratio
+        )
+        if need == 0:
+            return torch.empty(0, dtype=torch.int64, device=self.device)
+        dev = self.hisparse_attn_allocator
+        if dev.available_size() < need:
+            self._reclaimer.reclaim_device(need)
+            if dev.available_size() < need:
+                return None
+        return dev.alloc(need)
+
+    def free_buffer_extra(self, slots: torch.Tensor) -> None:
+        """Give back rows `alloc_buffer_extra` handed out (whole pages)."""
+        if slots.numel() == 0:
+            return
+        P = self.hisparse_page_size
+        # Taken at pre-allocation on the schedule stream, given back by a release on its own.
+        self.free_device_pages(handed_over(slots)[::P] // P)
+
+    def alloc_extend(
+        self,
+        prefix_lens: torch.Tensor,
+        prefix_lens_cpu: torch.Tensor,
+        seq_lens: torch.Tensor,
+        seq_lens_cpu: torch.Tensor,
+        last_loc: torch.Tensor,
+        extend_num_tokens: int,
+    ):
+        if self._reclaimer is not None:  # move resident pages to host to make room
+            num_new_pages_hisparse = get_num_new_pages(
+                seq_lens=seq_lens_cpu // self.compress_ratio,
+                page_size=self.hisparse_page_size,
+                prefix_lens=prefix_lens_cpu // self.compress_ratio,
+            )
+            num_new_pages_logical = get_num_new_pages(
+                seq_lens=seq_lens_cpu,
+                page_size=self.page_size,
+                prefix_lens=prefix_lens_cpu,
+            )
+            if (
+                num_new_pages_logical
+                <= self.logical_attn_allocator.available_size() // self.page_size
+                and num_new_pages_hisparse
+                > self.hisparse_attn_allocator.available_size()
+                // self.hisparse_page_size
+            ):
+                self._reclaimer.reclaim_device(
+                    num_new_pages_hisparse * self.hisparse_page_size
+                )
+        return super().alloc_extend(
+            prefix_lens,
+            prefix_lens_cpu,
+            seq_lens,
+            seq_lens_cpu,
+            last_loc,
+            extend_num_tokens,
+        )
+
+    def free_compressed(self, compressed_indices: torch.Tensor):
+        hisparse_indices = self.hisparse_kvcache.translate_loc_to_hisparse_device(
+            compressed_indices
+        )
+        hisparse_indices = hisparse_indices[hisparse_indices > 0]
+        if self.host_row0 is not None:  # pages on host hold no device frame
+            hisparse_indices = hisparse_indices[hisparse_indices < self.host_row0]
+        self.free_hisparse_indices(hisparse_indices)
+        self.full_to_hisparse_device_index_mapping[compressed_indices] = 0
+
+    # No deferred frees: free() clears the map at once (paging reads it to
+    # release, evict and redirect a request's pages).
+    def free_group_begin(self):
+        if self._reclaimer is not None:
+            return
+        super().free_group_begin()
+
+    def free_group_end(self):
+        if self._reclaimer is not None:
+            return
+        super().free_group_end()
+
+    def clear(self):
+        if self._reclaimer is not None:
+            self.release_ended_requests()
+            # their slots are in the rebuilt free list
+            self._reclaimer.forget_spare_scratch()
+        super().clear()
+        # row-cache scratch rows stay reserved across a cache flush
+        self._hs_drop_reserved_pages()

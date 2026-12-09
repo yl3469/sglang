@@ -29,13 +29,21 @@ from sglang.srt.managers.hisparse_coordinator import (
 )
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler_components.request_list import ReqList
-from sglang.srt.mem_cache.allocator.hipage import HiPageTokenToKVPoolAllocator
+from sglang.srt.mem_cache.allocator.hipage import (
+    HiPageAllocatorMixin,
+    HiPageDSV4TokenToKVPoolAllocator,
+)
 from sglang.srt.mem_cache.allocator.hisparse import (
     DeepSeekV4HiSparseTokenToKVPoolAllocator,
     HiSparseTokenToKVPoolAllocator,
 )
-from sglang.srt.mem_cache.hipage_memory_pool import HiPageDSATokenToKVPool
+from sglang.srt.mem_cache.hipage_memory_pool import (
+    HiPageC4DevicePool,
+    HiPageDSATokenToKVPool,
+)
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+from sglang.srt.mem_cache.memory_pool_host import DeepSeekV4PagedHostPool
+from sglang.srt.mem_cache.pool_host.common import make_kernel_ptr_table
 from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
 from sglang.srt.mem_cache.stream_handoff import handed_over, staged
 from sglang.srt.model_executor.runner_utils.capture_mode import (
@@ -82,6 +90,37 @@ class _HiPageMLAHost(MLATokenToKVPoolHost):
             return
         super().backup_from_device_all_layer(
             device_pool, host_indices, device_indices, io_backend
+        )
+
+    def destroy(self):
+        return
+
+
+class _HiPageDSV4Host(DeepSeekV4PagedHostPool):
+    """The DeepSeek-V4 ratio-4 host pool over the host pages of the device pool's
+    address range (no allocation, no registration: the range is pinned and mapped
+    for the GPU, so the transfer kernels use its addresses directly). Host slot s
+    is row host_row0 + s of the range."""
+
+    def __init__(self, *args, hs_device_pool=None, **kwargs):
+        self._hs_device_pool = hs_device_pool
+        super().__init__(*args, **kwargs)
+
+    def _allocate_host_buffers(self) -> None:
+        assert self.layout == "layer_first", self.layout
+        self.kv_buffer = self._hs_device_pool.hs_host_region()
+        assert len(self.kv_buffer) == self.layer_num and all(
+            tuple(b.shape) == (self.num_host_pages, self.item_bytes)
+            for b in self.kv_buffer
+        ), "HiSparse unified VA: host pages do not match the host pool"
+        self.data_refs = list(self.kv_buffer)
+        self.data_ptrs = make_kernel_ptr_table(
+            self.data_refs, self.gpu_device, host_memory_registered=False
+        )
+        logger.info(
+            "HiSparse unified VA: DeepSeek-V4 host pool of %d pages mapped in the "
+            "device pool's range",
+            self.num_host_pages,
         )
 
     def destroy(self):
@@ -423,6 +462,13 @@ class HiPageCoordinator(HiSparseCoordinator):
     _release_fenced = False
     _staging_received = False
 
+    @property
+    def hs_band(self) -> bool:
+        """The pool's range lends a band of the index-key reservation (DSA); a
+        range without one maps its device rows once and has nothing to grow or
+        take back."""
+        return self.hs_el is not None and self.hs_el.get("ik") is not None
+
     def __init__(
         self,
         req_to_token_pool: ReqToTokenPool,
@@ -495,9 +541,7 @@ class HiPageCoordinator(HiSparseCoordinator):
         # The pool's mapped ranges and their limits; None for a pool without them.
         allocator = self.token_to_kv_pool_allocator
         self.hs_el = (
-            allocator._hs_el
-            if isinstance(allocator, HiPageTokenToKVPoolAllocator)
-            else None
+            allocator._hs_el if isinstance(allocator, HiPageAllocatorMixin) else None
         )
         if self.enable_resident and self.hs_el is None:
             # A wrapper pool (hybrid-linear) hides the inner pool's ranges from the
@@ -514,7 +558,7 @@ class HiPageCoordinator(HiSparseCoordinator):
             0,
             0,
         ]  # band grows, band shrinks, pages relocated, buffer pages moved, evictions for room, rounds
-        if self.hs_el is not None:
+        if self.hs_band:
             self.hs_el_grow_band(log=True)
             # Every physical chunk the band and the index keys can ever map is created
             # now and pooled: a cuMemCreate at run time competes with PyTorch's caching
@@ -748,7 +792,7 @@ class HiPageCoordinator(HiSparseCoordinator):
     def _alloc_buffer_slots(self, num_slots: int) -> Optional[torch.Tensor]:
         if self._resident:  # move resident pages to host to make room
             self.reclaim_device(num_slots)
-        if self.hs_el is not None:  # buffers live below the band, their growth too
+        if self.hs_band:  # buffers live below the band, their growth too
             return self.token_to_kv_pool_allocator._hs_el_alloc_below_or_evict(
                 num_slots
             )
@@ -1239,7 +1283,7 @@ class HiPageCoordinator(HiSparseCoordinator):
         P = self.page_size
         if self.enable_resident:
             self.paging.step()
-        if self.hs_el is not None:  # lend index-K slack to the band now and then
+        if self.hs_band:  # lend index-K slack to the band now and then
             self.hs_el_stats[5] += 1
             if self.hs_el_stats[5] % 200 == 0:
                 self.hs_el_grow_band()
@@ -1636,6 +1680,8 @@ class HiPageCoordinator(HiSparseCoordinator):
             mapping=self.token_to_kv_pool_allocator.full_to_hisparse_device_index_mapping,
             num_real_reqs=self.num_real_reqs,
             output=top_k_indices,
+            # positions and seq_lens are in rows of compress_ratio tokens
+            compress_ratio=self.compress_ratio,
         )
 
     def swap_in_selected_pages(
@@ -1659,9 +1705,211 @@ class HiPageCoordinator(HiSparseCoordinator):
         return locs
 
 
-def hisparse_coordinator_cls() -> type[HiSparseCoordinator]:
-    """The coordinator a server builds for `--enable-hisparse`: HiPage's when
-    its switch is on."""
-    if envs.SGLANG_HISPARSE_PAGED.get():
-        return HiPageCoordinator
-    return HiSparseCoordinator
+class HiPageDSV4Coordinator(HiPageCoordinator):
+    """HiPage on DeepSeek-V4's offloaded ratio-4 layers. Paging works in their
+    compressed rows (4 tokens each, 64 to a page): a request longer than the hot
+    buffer keeps its ratio-4 rows where the prefill wrote them, and a decode step
+    that closes a row (seq_len % 4 == 0) maps it next to the request's previous
+    row. A shorter prompt gets its whole hot buffer when its staging completes,
+    as on main."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.enable_resident:
+            # A buffered prompt's hot buffer is charged at admission.
+            self.token_to_kv_pool_allocator.configure_paged_buffer(
+                device_buffer_size=self.device_buffer_size,
+                padded_buffer_size=self.padded_buffer_size,
+            )
+
+    def _dsv4_host_pool(self, num_host_pages: int) -> Tuple[type, dict]:
+        # Paged residency: the host pool is the host pages of the device pool's range.
+        self._hs_unified = (
+            isinstance(self.mem_pool_device, HiPageC4DevicePool)
+            and self.mem_pool_device._hs_va is not None
+        )
+        if not self._hs_unified:
+            return super()._dsv4_host_pool(num_host_pages)
+        # The host pages of the range: at least the host pool HiSparse sizes.
+        va_pages = (
+            self.mem_pool_device._hs_va.host_rows // self.mem_pool_device.page_size
+        )
+        if va_pages < num_host_pages:
+            raise ValueError(
+                f"HiSparse paged: {va_pages} host pages in the ratio-4 range, "
+                f"{num_host_pages} needed"
+            )
+        return _HiPageDSV4Host, dict(
+            num_host_pages=va_pages,
+            pin_memory=False,
+            hs_device_pool=self.mem_pool_device,
+        )
+
+    # ---- buffered prompts ----------------------------------------------------------------------------------------------
+    def reserve_buffered_host_rows(self, reqs) -> None:
+        """Also: a prompt that will stay buffered takes the device rows its hot
+        buffer adds to its prefill pages with its request slot, as admission
+        charged them. Its buffer is built when its staging completes, steps later;
+        requests admitted meanwhile must not take them."""
+        super().reserve_buffered_host_rows(reqs)
+        if not self.enable_resident:
+            return
+        for req in reqs:
+            rid = req.kv.req_pool_idx
+            held = self._recv_buffer_hold
+            if held is not None and rid in held:
+                continue
+            total = len(req.full_untruncated_fill_ids)
+            if self.host_token_len(total) > self._buffered_prompt_limit():
+                continue  # stays resident on its prefill pages
+            slots = self.token_to_kv_pool_allocator.alloc_buffer_extra(total)
+            if slots is None:
+                logger.warning(
+                    "HiSparse paged: no device rows to hold for the hot buffer of "
+                    "request %s; they are taken when its staging completes",
+                    req.rid,
+                )
+                continue
+            if slots.numel() > 0:
+                if held is None:
+                    held = self._recv_buffer_hold = {}
+                held[rid] = staged(slots)
+
+    def _place_ready_req(self, req: Req) -> None:
+        # The rows held since its request slot are this buffer's: give them back
+        # to the allocator, which hands them out again just below.
+        self._give_back_buffer_hold(req.kv.req_pool_idx)
+        if self._can_stay_resident(req):
+            self._make_resident(req)
+            return
+        # The whole hot buffer is taken now, past the prefill's pages.
+        self._reclaim_for_buffer(req)
+        self.alloc_device_buffer(req)
+
+    def _buffer_shortfall(self, req: Req) -> int:
+        """Device rows alloc_device_buffer adds to a buffered prompt's prefill
+        pages: the padded buffer is allocated whole."""
+        P = self.page_size
+        rows = req.extend_end // self.compress_ratio
+        return max(self.padded_buffer_size - -(-rows // P) * P, 0)
+
+    def _reclaim_for_buffer(self, req: Req) -> None:
+        need = self._buffer_shortfall(req)
+        dev = self.token_to_kv_pool_allocator.hisparse_attn_allocator
+        if need <= dev.available_size():
+            return
+        self.reclaim_device(need)
+        if dev.available_size() < need:
+            raise RuntimeError(
+                f"HiSparse paged: no room for the hot buffer of request {req.rid}: "
+                f"{need} device rows needed, {dev.available_size()} free after moving "
+                "resident pages to host"
+            )
+
+    # ---- decode --------------------------------------------------------------------------------------------------------
+    def _map_resident_batch(
+        self,
+        seq_lens: torch.Tensor,
+        out_cache_loc: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        seq_lens_cpu: torch.Tensor,
+        req_pool_indices_cpu: torch.Tensor,
+    ) -> bool:
+        """Every batch: a step whose new token closes a compressed row (seq_len %
+        4 == 0) maps that row's logical slot to a device row, the reserved buffer
+        slot of a buffered request, or for a resident request a paged device row
+        next to its previous row (or a fresh page). The rows to update are picked
+        on the host mirrors: no sync."""
+        if not self.enable_resident:
+            return False
+        r = self.compress_ratio
+        seq_cpu = [int(x) for x in seq_lens_cpu.tolist()]
+        rpi_cpu = [int(x) for x in req_pool_indices_cpu.tolist()]
+        active = [i for i, n in enumerate(seq_cpu) if n % r == 0]
+        if not active:
+            return True
+        resident = [j for j, i in enumerate(active) if rpi_cpu[i] in self._resident]
+        buffered = [j for j, i in enumerate(active) if rpi_cpu[i] not in self._resident]
+        idx = self._gpu_rows(active)
+        active_seq_lens = seq_lens[idx]
+        active_req_pool_indices = req_pool_indices[idx]
+        compressed_seq_lens = active_seq_lens // r
+        reserved_positions = (compressed_seq_lens - 1).clamp(
+            max=self.device_buffer_size
+        )
+        reserved_buffer_loc = self.req_to_device_buffer[
+            active_req_pool_indices, reserved_positions
+        ]
+        if resident:
+            self._resident_steps += 1
+            res_idx = self._gpu_rows(resident)
+            reserved_buffer_loc[res_idx] = self._resident_decode_rows(
+                active_seq_lens[res_idx],
+                active_req_pool_indices[res_idx],
+                [seq_cpu[active[j]] // r for j in resident],
+            )
+        if buffered:
+            # A resident request has no buffer: its reserved column stays as it is.
+            buf_rows, buf_locs = active_req_pool_indices, reserved_buffer_loc
+            if resident:
+                b = self._gpu_rows(buffered)
+                buf_rows, buf_locs = buf_rows[b], buf_locs[b]
+            self.req_device_buffer_token_locs[:, buf_rows, self.device_buffer_size] = (
+                buf_locs.to(torch.int32)
+            )
+        compressed_locs = self.token_to_kv_pool_allocator.get_last_loc_compressed(
+            out_cache_loc[idx]
+        )
+        self.mem_pool_device.full_to_hisparse_device_index_mapping[compressed_locs] = (
+            reserved_buffer_loc
+        )
+        return True
+
+    def _resident_decode_rows(
+        self,
+        seq_lens: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        rows_cpu: List[int],
+    ) -> torch.Tensor:
+        """Device rows of the compressed rows resident requests close this step:
+        the row after the previous one in its page, or the first of a fresh page.
+        seq_lens: token counts (each a multiple of 4); rows_cpu: their row counts."""
+        r = self.compress_ratio
+        P = self.page_size
+        dev = self.token_to_kv_pool_allocator.hisparse_attn_allocator
+        need_pages = sum(1 for c in rows_cpu if (c - 1) % P == 0)
+        if need_pages * P > dev.available_size():
+            self.reclaim_device(need_pages * P)
+        mapping = self.token_to_kv_pool_allocator.full_to_hisparse_device_index_mapping
+        # Row c - 2 holds token 4c - 5 (a resident request has more rows than a
+        # buffer, so c >= 2); it shares the open page with row c - 1 unless that one
+        # starts a page, and an open page is never sealed, so its slot is a device row.
+        prev_logical = (
+            self.req_to_token_pool.req_to_token[req_pool_indices, seq_lens - r - 1].to(
+                torch.int64
+            )
+            // r
+        )
+        new_locs = dev.alloc_decode(
+            seq_lens // r,
+            torch.tensor(rows_cpu, dtype=torch.int64),
+            mapping[prev_logical],
+        )
+        if new_locs is None:
+            raise RuntimeError(
+                "HiSparse resident decode allocation failed after reclaim"
+            )
+        return new_locs.to(torch.int64)
+
+
+def hisparse_coordinator_cls(
+    token_to_kv_pool_allocator=None,
+) -> type[HiSparseCoordinator]:
+    """The coordinator a server builds for `--enable-hisparse` over
+    `token_to_kv_pool_allocator`: HiPage's when its switch is on, the DeepSeek-V4
+    one over a HiPage DeepSeek-V4 allocator."""
+    if not envs.SGLANG_HISPARSE_PAGED.get():
+        return HiSparseCoordinator
+    if isinstance(token_to_kv_pool_allocator, HiPageDSV4TokenToKVPoolAllocator):
+        return HiPageDSV4Coordinator
+    return HiPageCoordinator
