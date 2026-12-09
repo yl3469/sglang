@@ -147,6 +147,10 @@ class HiPageTokenToKVPoolAllocator(HiSparseTokenToKVPoolAllocator):
     def set_reclaimer(self, reclaimer) -> None:
         self._reclaimer = reclaimer
 
+    def hs_logical_rows(self) -> int:
+        """Logical rows the map covers (its padding page included, its trailing -1 not)."""
+        return int(self.full_to_hisparse_device_index_mapping.numel()) - 1
+
     def device_free_slots(self) -> int:
         return self._device_free()
 

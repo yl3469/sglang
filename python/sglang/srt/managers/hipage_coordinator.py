@@ -414,6 +414,8 @@ class HiPageCoordinator(HiSparseCoordinator):
     hs_short_resident = False
     hs_host_scarce = False
     paging = None
+    # the pool's row geometry under paged residency
+    hs_geo = None
     _resident = types.MappingProxyType({})
     _resident_steps = 0
     _release_queue = None
@@ -538,14 +540,9 @@ class HiPageCoordinator(HiSparseCoordinator):
         self._hs_arange_page = torch.arange(
             self.page_size, dtype=torch.int64, device=device
         )
-        # Load every variant of the device-to-device copy kernel while device memory
-        # has room (num_locs_upper is a constexpr: one variant per power of two up to
-        # 256); a variant first needed with the pool full fails to load. Identity
-        # copies of the padding slot 0, which no request owns.
+        # The kernels paging launches on the pool, loaded while device memory has room.
         if self.enable_resident:
-            for n in (1, 2, 3, 5, 9, 16, 17, 32, 33, 48, 65, 80, 129, 144):
-                z = torch.zeros(n, dtype=torch.int64, device=device)
-                self.mem_pool_device.transfer_values_on_device(z, z)
+            self.mem_pool_device.hs_paged_warmup()
         self.req_resident = torch.zeros(
             max_num_req_slots, dtype=torch.int8, device=device
         )
@@ -586,6 +583,8 @@ class HiPageCoordinator(HiSparseCoordinator):
             )
 
         if self.enable_resident:
+            # Rows, pages and tokens per row of the pool, as paging sees them.
+            self.hs_geo = self.mem_pool_device.hs_paged_geometry()
             # Built last: it reads the shared-index groups and the band's limits.
             self.paging = HiPagePagingManager(self)
             if self.hs_exclusive:
