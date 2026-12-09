@@ -22,6 +22,7 @@ from sglang.srt.managers.hipage_coordinator import (
     HiPageDSV4Coordinator,
     _HiPageDSV4Host,
 )
+from sglang.srt.managers.hipage_paging import HiPagePagingManager
 from sglang.srt.mem_cache.allocator.hipage import HiPageDSV4TokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
@@ -574,6 +575,143 @@ class TestPagedDSV4Coordinator(CustomTestCase):
         self.assertEqual(new_rows[1], new_rows[0] + 1)
         # A resident request has no buffer: its reserved column is left alone.
         self.assertTrue(bool((coordinator.req_device_buffer_token_locs == -1).all()))
+
+
+class _Launch:
+    """Records a Triton launch: kernel[grid](*args, **constexprs)."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __getitem__(self, grid):
+        return lambda *args, **kw: self.calls.append((grid, args, kw))
+
+
+class TestPagedDSV4RowCache(CustomTestCase):
+    def test_a_v4_row_is_copied_as_its_value_and_its_scale(self):
+        from sglang.srt.managers import hipage_paging as hp
+        from sglang.srt.mem_cache.hipage_layout import HiPageRowGeometry
+
+        paging = object.__new__(HiPagePagingManager)
+        paging._geo = HiPageRowGeometry(
+            page_rows=C4,
+            row_stride=PAGE_BYTES // C4,
+            compress_ratio=4,
+            row_copy="dsv4_split",
+            rowcache_needs_prefetch=False,
+        )
+        paging._row = paging._geo.row_stride
+        paging._rc_blocks = 2
+        paging._layer_k = [0, 1]
+        paging.gptrs = torch.zeros((2, 1), dtype=torch.int64)
+        paging.rc_src = paging.rc_dst = torch.zeros((2, 8), dtype=torch.int32)
+        paging.rc_total = torch.zeros((2, 1), dtype=torch.int32)
+        split, linear = _Launch(), _Launch()
+        with (
+            mock.patch.object(hp.paging_kernels, "row_cache_copy_dsv4", split),
+            mock.patch.object(hp.paging_kernels, "row_cache_copy", linear),
+        ):
+            paging._rc_copy(1, 1, inline=True)
+        self.assertEqual(linear.calls, [])
+        ((grid, args, kw),) = split.calls
+        self.assertEqual(grid, (8,))
+        self.assertEqual(args[1], 1)  # the layer's pointer column
+        # 8-byte words: a page of 4680, a slot's 72 value words, scales from word 4608
+        self.assertEqual(
+            (kw["PAGE"], kw["PAGE_W"], kw["VAL_W"], kw["SCALE_OFF_W"], kw["TILE"]),
+            (C4, PAGE_BYTES // 8, 576 // 8, C4 * 576 // 8, 128),
+        )
+
+    def test_the_resident_page_table_is_built_once_per_forward(self):
+        built = []
+
+        def table(*, page_table, mapping, seq_lens, page_size):
+            built.append((page_table.data_ptr(), seq_lens.tolist(), page_size))
+            return mapping[page_table.long() * page_size] // page_size
+
+        coordinator = object.__new__(HiPageDSV4Coordinator)
+        coordinator.page_size = C4
+        coordinator._hs_pt_memo = None
+        mapping = torch.arange(16 * C4, dtype=torch.int64) + 3 * C4
+        coordinator.token_to_kv_pool_allocator = SimpleNamespace(
+            full_to_hisparse_device_index_mapping=mapping
+        )
+        page_table = torch.tensor([[2, 5], [7, 0]], dtype=torch.int32)
+        lens = torch.tensor([100, 30])
+        owner, other = object(), object()
+        with (
+            mock.patch.object(hc, "resident_page_table", table),
+            mock.patch.object(torch.cuda, "is_current_stream_capturing", lambda: False),
+        ):
+            first = coordinator.resident_page_table_for(page_table, lens, owner=owner)
+            again = coordinator.resident_page_table_for(page_table, lens, owner=owner)
+            coordinator.resident_page_table_for(page_table, lens, owner=other)
+        self.assertIs(first, again)
+        self.assertEqual(len(built), 2)
+        self.assertEqual(built[0][1:], ([100, 30], C4))
+        self.assertEqual(first.tolist(), [[5, 8], [10, 3]])
+
+
+class _Host:
+    """A V4 host pool that records how rows reach it."""
+
+    page_size = C4
+
+    def __init__(self):
+        self.calls = []
+
+    def alloc_paged_token_slots(self, table, allocated, rid, start, n):
+        table[rid, start : start + n] = 10 * C4 + torch.arange(start, start + n)
+        return table[rid, start : start + n]
+
+    def backup_tokens_from_device_all_layer(self, host_locs, device_locs):
+        self.calls.append(("rows", host_locs.tolist(), device_locs.tolist()))
+
+    def backup_from_device_all_layer(self, pool, host_locs, device_locs, io_backend):
+        self.calls.append(("pages", host_locs.tolist(), device_locs.tolist()))
+
+
+class TestPagedDSV4Seal(CustomTestCase):
+    def test_a_seal_from_inside_a_page_copies_its_head_by_rows(self):
+        rid = 0
+        req_to_token = torch.arange(4 * PAGE, dtype=torch.int32).unsqueeze(0)
+        mapping = torch.arange(4 * C4 + 1, dtype=torch.int64) + 5 * C4
+        host = _Host()
+        paging = object.__new__(HiPagePagingManager)
+        paging._check = True
+        paging.stats = [0] * 5
+        paging.register = mock.MagicMock()
+        from sglang.srt.mem_cache.hipage_layout import HiPageRowGeometry
+
+        paging._coordinator = SimpleNamespace(
+            page_size=C4,
+            hs_spec_res=False,
+            hs_geo=HiPageRowGeometry(
+                page_rows=C4, row_stride=585, compress_ratio=4, row_copy="dsv4_split"
+            ),
+            req_to_token_pool=SimpleNamespace(req_to_token=req_to_token),
+            token_to_kv_pool_allocator=SimpleNamespace(
+                full_to_hisparse_device_index_mapping=mapping
+            ),
+            mem_pool_host=host,
+            mem_pool_device=None,
+            req_to_host_pool=torch.full((1, 4 * C4), -1, dtype=torch.int64),
+            req_to_host_pool_allocated_len=torch.zeros(1, dtype=torch.int64),
+            _resident={
+                rid: SimpleNamespace(kv=SimpleNamespace(kv_allocated_len=4 * 200))
+            },
+            _hs_staged_len={rid: 100},
+        )
+        paging.seal_all()  # rows [100, 192): the staged prefix ends inside page 1
+        kinds = [c[0] for c in host.calls]
+        self.assertEqual(kinds, ["rows", "pages"])
+        _, head_host, head_dev = host.calls[0]
+        self.assertEqual(head_host, [10 * C4 + r for r in range(100, 128)])
+        self.assertEqual(head_dev, [5 * C4 + r for r in range(100, 128)])
+        _, body_host, body_dev = host.calls[1]
+        self.assertEqual(body_host, [10 * C4 + r for r in range(128, 192)])
+        self.assertEqual(body_dev[0], 5 * C4 + 128)
+        self.assertEqual(paging._coordinator._hs_staged_len[rid], 192)
 
 
 if __name__ == "__main__":

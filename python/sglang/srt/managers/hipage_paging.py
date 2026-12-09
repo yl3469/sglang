@@ -10,7 +10,7 @@ import torch
 from sglang.kernels.ops.kvcache import hipage_paging as paging_kernels
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.graph_variants import HIPAGE_RESIDENT
-from sglang.srt.mem_cache.hipage_layout import logical_rows
+from sglang.srt.mem_cache.hipage_layout import DSV4_VALUE_BYTES, logical_rows
 from sglang.srt.mem_cache.stream_handoff import handed_over, staged
 from sglang.srt.model_executor.runner_utils.capture_mode import (
     get_capture_attention_variant,
@@ -1404,6 +1404,26 @@ class HiPagePagingManager:
         own copy, which nothing overlaps: four times the programs of the side-stream copies."""
         row = self._row
         nb = self._rc_blocks * (4 if inline else 1)
+        if self._geo.row_copy == "dsv4_split":
+            # a row is a value run and a scale word inside its page
+            P = self._geo.page_rows
+            val_w = DSV4_VALUE_BYTES // 8
+            paging_kernels.row_cache_copy_dsv4[(nb,)](
+                self.gptrs,
+                self._layer_k[layer_id],
+                self.rc_src[g],
+                self.rc_dst[g],
+                self.rc_total[g],
+                NB=nb,
+                RPI=64,
+                PAGE=P,
+                PAGE_W=self._geo.page_bytes // 8,
+                VAL_W=val_w,
+                SCALE_OFF_W=P * DSV4_VALUE_BYTES // 8,
+                TILE=1 << (val_w - 1).bit_length(),
+                num_warps=8,
+            )
+            return
         paging_kernels.row_cache_copy[(nb,)](
             self.gptrs,
             self._layer_k[layer_id],
