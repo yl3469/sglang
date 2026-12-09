@@ -486,6 +486,42 @@ class TestPagedDSV4Coordinator(CustomTestCase):
                 hc.hisparse_coordinator_cls(dsv4), base_coordinator.HiSparseCoordinator
             )
 
+    def test_what_paged_v4_does_not_cover_is_refused(self):
+        def check(env=None, mode="null", backend="flashmla", draft=0, algo=None):
+            with (
+                mock.patch.dict(os.environ, env or {}),
+                mock.patch(
+                    "sglang.srt.runtime_context.get_disagg",
+                    lambda: SimpleNamespace(disaggregation_mode=mode),
+                ),
+                mock.patch(
+                    "sglang.srt.runtime_context.get_exec",
+                    lambda: SimpleNamespace(
+                        kernel=SimpleNamespace(dsv4_attn_backend=backend)
+                    ),
+                ),
+                mock.patch(
+                    "sglang.srt.runtime_context.get_spec",
+                    lambda: SimpleNamespace(speculative_algorithm=algo),
+                ),
+                mock.patch.object(torch.cuda, "is_available", lambda: True),
+                mock.patch.object(torch.version, "hip", None),
+            ):
+                hc.check_dsv4_paged_supported(num_draft_tokens=draft)
+
+        check()
+        for kwargs, what in (
+            (dict(draft=3), "speculative"),
+            (dict(algo="DSPARK"), "speculative"),
+            (dict(env={"SGLANG_HISPARSE_PAGED_EXCLUSIVE": "1"}), "EXCLUSIVE"),
+            (dict(env={"SGLANG_HISPARSE_PAGED_SHORT_RESIDENT": "1"}), "SHORT_RESIDENT"),
+            (dict(mode="decode"), "PD"),
+            (dict(backend="flashmla_mega"), "flashmla_mega"),
+            (dict(backend="trtllm"), "trtllm"),
+        ):
+            with self.subTest(what=what), self.assertRaisesRegex(ValueError, what):
+                check(**kwargs)
+
     def _coordinator(self, free_rows=0):
         coordinator = object.__new__(HiPageDSV4Coordinator)
         coordinator.page_size = C4

@@ -504,8 +504,10 @@ class HiPageCoordinator(HiSparseCoordinator):
         self.enable_resident = envs.SGLANG_HISPARSE_PAGED.get()
         if self.enable_resident and not self._hs_unified:
             raise ValueError(
-                "SGLANG_HISPARSE_PAGED needs the DSA HiSparse pool on its mapped "
-                "address range (not DeepSeek V4, MiniMax or a hybrid-linear pool)."
+                "SGLANG_HISPARSE_PAGED needs a HiPage pool on its mapped address "
+                "range: the DSA pool (GLM-5.x, DeepSeek-V3.2) or the DeepSeek-V4 "
+                "ratio-4 pool. MiniMax and hybrid linear-attention pools are not "
+                "supported yet."
             )
         # Exclusive placement: a page in the device pool holds a host slot only
         # until the slot is needed, so the logical pool may exceed the host pool.
@@ -547,8 +549,8 @@ class HiPageCoordinator(HiSparseCoordinator):
             # A wrapper pool (hybrid-linear) hides the inner pool's ranges from the
             # allocator, which would then never grow them.
             raise ValueError(
-                "SGLANG_HISPARSE_PAGED needs the allocator to hold the DSA HiSparse "
-                "pool itself, not a wrapper around it."
+                "SGLANG_HISPARSE_PAGED needs the allocator to hold the HiPage pool "
+                "itself, not a wrapper around it."
             )
         self.hs_el_stats = [
             0,
@@ -1716,6 +1718,33 @@ class HiPageCoordinator(HiSparseCoordinator):
         return locs
 
 
+def check_dsv4_paged_supported(*, num_draft_tokens: int) -> None:
+    """Refuse what HiPage on DeepSeek-V4 does not cover yet, before any pool or
+    stream is touched."""
+    from sglang.srt.runtime_context import get_disagg, get_exec, get_spec
+
+    what = None
+    if num_draft_tokens > 0 or get_spec().speculative_algorithm:
+        what = "speculative decoding (MTP, DSpark)"
+    elif envs.SGLANG_HISPARSE_PAGED_EXCLUSIVE.get():
+        what = "SGLANG_HISPARSE_PAGED_EXCLUSIVE"
+    elif envs.SGLANG_HISPARSE_PAGED_SHORT_RESIDENT.get():
+        what = "SGLANG_HISPARSE_PAGED_SHORT_RESIDENT"
+    elif get_disagg().disaggregation_mode not in (None, "null"):
+        what = "PD disaggregation"
+    elif not torch.cuda.is_available() or torch.version.hip is not None:
+        what = "a platform other than CUDA (it needs CUDA virtual memory management)"
+    elif get_exec().kernel.dsv4_attn_backend in ("flashmla_mega", "trtllm"):
+        what = (
+            f"--dsv4-attn-backend {get_exec().kernel.dsv4_attn_backend} (the paged "
+            "ratio-4 pool is read in the V4 KV layout through FlashMLA)"
+        )
+    if what is not None:
+        raise ValueError(
+            f"SGLANG_HISPARSE_PAGED on DeepSeek-V4 is not supported with {what} yet."
+        )
+
+
 class HiPageDSV4Coordinator(HiPageCoordinator):
     """HiPage on DeepSeek-V4's offloaded ratio-4 layers. Paging works in their
     compressed rows (4 tokens each, 64 to a page): a request longer than the hot
@@ -1724,8 +1753,10 @@ class HiPageDSV4Coordinator(HiPageCoordinator):
     row. A shorter prompt gets its whole hot buffer when its staging completes,
     as on main."""
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+    def __init__(self, *args, num_draft_tokens: int = 0, **kwargs):
+        if envs.SGLANG_HISPARSE_PAGED.get():
+            check_dsv4_paged_supported(num_draft_tokens=num_draft_tokens)
+        super().__init__(*args, num_draft_tokens=num_draft_tokens, **kwargs)
         if self.enable_resident:
             # A buffered prompt's hot buffer is charged at admission.
             self.token_to_kv_pool_allocator.configure_paged_buffer(
