@@ -1768,11 +1768,22 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         if not self._unified_kv:
             for ratio, config in configs.items():
                 pool_cls = kv_pool_cls
+                extra = {}
                 if ratio == 4 and enable_hisparse:
                     assert not self.uniform_fp8, (
                         "enable_hisparse is not supported with --dsv4-attn-backend trtllm."
                     )
                     pool_cls = HiSparseC4DevicePool
+                    if envs.SGLANG_HISPARSE_PAGED.get():
+                        from sglang.srt.mem_cache.hipage_memory_pool import (
+                            HiPageC4DevicePool,
+                        )
+
+                        # HiPage: host rows for the whole logical ratio-4 space (the
+                        # allocator's map, its padding page included) in the pool's
+                        # address range.
+                        pool_cls = HiPageC4DevicePool
+                        extra["hs_host_rows"] = self.c4_logical_size + page_size // 4
                 self.kv_pools[ratio] = self._make_kv_pool(
                     size=config.kv_size,
                     page_size=page_size // ratio,
@@ -1783,6 +1794,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                     global_page_size=page_size,
                     cls=pool_cls,
                     kv_layout=self.compressed_kv_layout(ratio),
+                    **extra,
                 )
             for ratio, sources in low_ratio_sources.items():
                 self.kv_pools[ratio] = self._make_kv_pool(
@@ -1857,10 +1869,12 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         global_page_size: int,
         cls: type = DeepSeekV4SingleKVPool,
         kv_layout: KVLayout = KVLayout.V4,
+        **extra,
     ) -> DeepSeekV4SingleKVPool:
         """Build a full / SWA / c4 / c128 single-KV pool. ``global_page_size``
         is the model-wide logical page size. CUDA pools use it to reserve enough
-        physical rows for the allocator's dummy logical page.
+        physical rows for the allocator's dummy logical page. ``extra``: keyword
+        arguments of ``cls`` only (HiPageC4DevicePool's hs_host_rows).
         Overridden by :class:`DSV4NPUTokenToKVPool` to swap in the NPU bf16
         PA_ND variant, which needs ``global_page_size`` for its kernel view."""
         return cls(
@@ -1874,6 +1888,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             enable_memory_saver,
             global_page_size=global_page_size,
             kv_layout=kv_layout,
+            **extra,
         )
 
     def _window_kv_layout(self) -> KVLayout:

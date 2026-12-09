@@ -1,19 +1,29 @@
 from __future__ import annotations
 
 import logging
-from typing import Optional
+from typing import List, Optional, Union
 
 import torch
 
+from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.srt.environ import envs
 from sglang.srt.layers.radix_attention import RadixAttention
-from sglang.srt.mem_cache.hipage_layout import HiPageRowGeometry
+from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
+    HiSparseC4DevicePool,
+    _num_dsv4_physical_kv_pages,
+)
+from sglang.srt.mem_cache.hipage_layout import (
+    DSV4_SCALE_BYTES,
+    DSV4_VALUE_BYTES,
+    HiPageRowGeometry,
+)
 from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
 from sglang.srt.mem_cache.index_key_cache import IndexKeyCache
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
     unwrap_write_loc,
 )
+from sglang.srt.utils import ceil_div, is_hip, is_npu, is_xpu
 
 # mapping on device memory, host memory and memory allocator
 
@@ -351,4 +361,229 @@ class HiPageDSATokenToKVPool(HiSparseDSATokenToKVPool):
             cache_k_nope,
             cache_k_rope,
             layer_id_override=layer_id_override,
+        )
+
+
+class HiPageC4DevicePool(HiSparseC4DevicePool):
+    """The DeepSeek-V4 ratio-4 HiSparse pool with every layer's device pages and
+    `hs_host_rows` host rows in one mapped address range, so a map entry at or
+    above host_row0 names a host row that attention reads in place.
+
+    A V4 page is 64 slots padded to 37440 B = 64 x 585 B, so with rows of 585 B
+    the host rows start on a page boundary and the attention view [pages, 37440]
+    (get_key_buffer) reaches host page (h0 + s) / 64 at host slot s. No band: the
+    index keys live in DeepSeekV4IndexerPool, so there is nothing to lend, and the
+    device pages are mapped once."""
+
+    # (class defaults for pools built without __init__: no mapped range)
+    _hs_el = None
+    _hs_va = None
+
+    def __init__(
+        self,
+        size: int,
+        page_size: int,
+        dtype: torch.dtype,
+        qk_nope_head_dim: int,
+        qk_rope_head_dim: int,
+        layer_num: int,
+        device: str,
+        enable_memory_saver: bool,
+        start_layer: int | None = None,
+        end_layer: int | None = None,
+        kv_layout: Union[str, KVLayout] = KVLayout.V4,
+        global_page_size: int | None = None,
+        *,
+        hs_host_rows: int,
+    ):
+        # The parent constructors create the buffers, so these come first.
+        self._hs_va = None
+        self._hs_el = None
+        self._hs_host_rows = int(hs_host_rows)
+        super().__init__(
+            size,
+            page_size,
+            dtype,
+            qk_nope_head_dim,
+            qk_rope_head_dim,
+            layer_num,
+            device,
+            enable_memory_saver,
+            start_layer,
+            end_layer,
+            kv_layout=kv_layout,
+            global_page_size=global_page_size,
+        )
+
+    def _create_buffers(self):
+        # Before any mapping: what the range cannot hold or serve.
+        if self.kv_layout is not KVLayout.V4:
+            raise ValueError(
+                "SGLANG_HISPARSE_PAGED on DeepSeek-V4 needs the V4 KV layout of the "
+                f"ratio-4 cache, got {self.kv_layout}."
+            )
+        if self.memory_saver_adapter.enabled:
+            raise ValueError(
+                "SGLANG_HISPARSE_PAGED on DeepSeek-V4 is not supported with the "
+                "memory saver."
+            )
+        if self.custom_mem_pool is not None:
+            raise ValueError(
+                "SGLANG_HISPARSE_PAGED on DeepSeek-V4 is not supported with a custom "
+                "memory pool (PD NVLink transfers)."
+            )
+        if is_hip() or is_npu() or is_xpu():
+            raise ValueError(
+                "SGLANG_HISPARSE_PAGED on DeepSeek-V4 needs CUDA virtual memory "
+                "management and host memory the GPU reads in place (GB200 / GB300)."
+            )
+        from sglang.srt.mem_cache.hipage_elastic import ElasticFamily
+        from sglang.srt.mem_cache.pool_host.base import host_memory_preflight
+
+        # What the parent's create_buffer sets besides allocating.
+        self.kv_cache_total_dim = self.get_bytes_per_token()
+        self.bytes_per_page_padded = self.kv_layout.page_bytes(self.page_size)
+        assert self.store_dtype == torch.uint8
+        page_bytes = self.bytes_per_page_padded
+        P = self.page_size
+        # A row's stride in address arithmetic: a padded page is P rows of it.
+        item = page_bytes // P
+        assert item * P == page_bytes, (page_bytes, P)
+        num_pages = _num_dsv4_physical_kv_pages(
+            self.size, self.page_size, self.global_page_size
+        )
+        host_rows = ceil_div(self._hs_host_rows, P) * P
+        allocation_bytes, available_bytes = host_memory_preflight(
+            [host_rows * item] * self.layer_num, device=self.device
+        )
+        if allocation_bytes > available_bytes:
+            raise ValueError(
+                "Not enough host memory for the HiSparse ratio-4 host rows: "
+                f"{allocation_bytes / 1e9:.2f} GB requested, "
+                f"{available_bytes / 1e9:.2f} GB free."
+            )
+        fam = ElasticFamily(
+            self.device,
+            self.layer_num,
+            num_pages * page_bytes,
+            num_pages * page_bytes,  # mapped once: no band
+            "c4",
+            host_rows=host_rows,
+            item=item,
+            page=P,
+        )
+        self._hs_va = fam
+        self.kv_buffer = [
+            fam.view(layer, num_pages * page_bytes)
+            .view(torch.uint8)
+            .view(num_pages, page_bytes)
+            for layer in range(self.layer_num)
+        ]
+        for buf in self.kv_buffer:  # the static pool's torch.zeros
+            buf.zero_()
+        # The range's limits, as the paging allocator reads them: no band lent from
+        # index keys, rows mapped once.
+        self._hs_el = dict(
+            size=self.size,
+            row=item,
+            E=0,
+            band_max=0,
+            k_min=self.size,
+            k_max=self.size,
+            kv=fam,
+            ik=None,
+            pinned=True,
+            dev_max_page=self.size // P,
+        )
+        logger.info(
+            "HiPage DeepSeek-V4: %d ratio-4 layers x (%d device pages + %d host "
+            "pages of %d B); host row 0 at index %d",
+            self.layer_num,
+            num_pages,
+            host_rows // P,
+            page_bytes,
+            fam.host_row0(0),
+        )
+
+    def get_key_buffer(self, layer_id: int):
+        """The layer's pages as attention reads them: the device pages, then the
+        range's gap, then its host pages (page h0 / P on), so a slot at or above
+        host_row0 is a host row read in place. Writers and prefill gathers get it
+        too; they only touch device slots."""
+        view = (
+            self._hs_va.unified_view(layer_id - self.start_layer)
+            .view(torch.uint8)
+            .view(-1, self.bytes_per_page_padded)
+        )
+        # as the parent's: the store dtype viewed as the KV dtype
+        return view.view(self.dtype) if self.store_dtype != self.dtype else view
+
+    def hs_paged_geometry(self) -> HiPageRowGeometry:
+        """Paging's view: a row is one compressed entry (4 tokens) in a page of 64
+        padded to bytes_per_page_padded, i.e. row_stride = page bytes / 64."""
+        # The row cache's split copy: a slot's value run, then all slots' scales.
+        assert self.kv_layout.row_addressing(self.page_size) == (
+            DSV4_VALUE_BYTES,
+            self.page_size * DSV4_VALUE_BYTES,
+            DSV4_SCALE_BYTES,
+        ), self.kv_layout
+        return HiPageRowGeometry(
+            page_rows=self.page_size,
+            row_stride=self.bytes_per_page_padded // self.page_size,
+            compress_ratio=self.compress_ratio,
+            row_copy="dsv4_split",
+            rowcache_needs_prefetch=False,
+        )
+
+    def hs_layer_ptrs(self) -> list:
+        """Per pool layer, the base address of its pages."""
+        return [[int(buf.data_ptr())] for buf in self.kv_buffer]
+
+    def hs_host_region(self) -> List[torch.Tensor]:
+        """The host pages of the range, per layer [host pages, page bytes] (not
+        contiguous across layers)."""
+        fam = self._hs_va
+        region = fam.host_region()
+        return [
+            region[layer].view(
+                fam.host_rows // self.page_size, self.bytes_per_page_padded
+            )
+            for layer in range(self.layer_num)
+        ]
+
+    def hs_paged_warmup(self) -> None:
+        """Load the resident-row kernels paging launches on this pool while device
+        memory has room (a Triton kernel first loaded with the pool full fails to
+        load): compressed row translation, the length mask, the resident page table."""
+        from sglang.kernels.ops.kvcache.hipage_resident import (
+            mask_resident_seq_lens,
+            resident_page_table,
+            translate_resident_rows,
+        )
+
+        dev = self.device
+        mapping = torch.zeros(self.page_size, dtype=torch.int64, device=dev)
+        one = torch.zeros(1, dtype=torch.int64, device=dev)
+        resident = torch.zeros(1, dtype=torch.int8, device=dev)
+        top_k = torch.full((1, 1), -1, dtype=torch.int32, device=dev)
+        req_to_token = torch.zeros((1, 4), dtype=torch.int32, device=dev)
+        lens = mask_resident_seq_lens(
+            seq_lens=one, req_pool_indices=one, resident=resident
+        )
+        translate_resident_rows(
+            top_k=top_k,
+            req_pool_indices=one,
+            seq_lens=lens,
+            resident=resident,
+            req_to_token=req_to_token,
+            mapping=mapping,
+            num_real_reqs=torch.zeros(1, dtype=torch.int32, device=dev),
+            output=torch.empty_like(top_k),
+            compress_ratio=self.compress_ratio,
+        )
+        resident_page_table(
+            page_table=torch.zeros((1, 1), dtype=torch.int32, device=dev),
+            mapping=mapping,
+            seq_lens=one,
+            page_size=self.page_size,
         )
