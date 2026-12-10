@@ -148,6 +148,15 @@ from sglang.srt.utils.foundry_adapter import get_foundry_adapter
 logger = logging.getLogger(__name__)
 
 
+def hisparse_dsa_pool_class() -> type:
+    """The DSA pool --enable-hisparse builds, alone or as the full pool of a hybrid
+    linear-attention model (Kimi-K3.1): HiPage's, on its mapped address range,
+    under SGLANG_HISPARSE_PAGED."""
+    if envs.SGLANG_HISPARSE_PAGED.get():
+        return HiPageDSATokenToKVPool
+    return HiSparseDSATokenToKVPool
+
+
 def _should_elide_dsa_index_k(*, is_draft_worker: bool) -> bool:
     """Shared-topk layers get a 0-row index-K buffer; HiCache and PD must skip those entries."""
     memory_config = get_memory()
@@ -2597,11 +2606,7 @@ class KVCacheConfigurator:
             reject_out_of_tree_path(
                 current_platform, subsystem="the HiSparse DSA KV pool"
             )
-            PoolCls = (
-                HiPageDSATokenToKVPool
-                if envs.SGLANG_HISPARSE_PAGED.get()
-                else HiSparseDSATokenToKVPool
-            )
+            PoolCls = hisparse_dsa_pool_class()
             from sglang.srt.mem_cache.sparsity import parse_hisparse_config
 
             pool_kwargs["host_to_device_ratio"] = (
@@ -2966,7 +2971,8 @@ class KVCacheConfigurator:
             )
             from sglang.srt.mem_cache.sparsity import parse_hisparse_config
 
-            full_pool_class = HiSparseDSATokenToKVPool
+            # Kimi-K3.1: its DSA layers' pool inside the hybrid pool.
+            full_pool_class = hisparse_dsa_pool_class()
             extra_args["host_to_device_ratio"] = (
                 parse_hisparse_config().host_to_device_ratio
             )

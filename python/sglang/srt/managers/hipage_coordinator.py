@@ -461,6 +461,8 @@ class HiPageCoordinator(HiSparseCoordinator):
     _hs_unified = False
     _release_fenced = False
     _staging_received = False
+    # model layer id -> pool layer (a hybrid linear-attention pool); None: the same
+    _pool_layer_index = None
 
     @property
     def hs_band(self) -> bool:
@@ -505,8 +507,8 @@ class HiPageCoordinator(HiSparseCoordinator):
         if self.enable_resident and not self._hs_unified:
             raise ValueError(
                 "SGLANG_HISPARSE_PAGED needs a HiPage pool on its mapped address "
-                "range: the DSA pool (GLM-5.x, DeepSeek-V3.2) or the DeepSeek-V4 "
-                "ratio-4 pool. MiniMax and hybrid linear-attention pools are not "
+                "range: the DSA pool (GLM-5.x, DeepSeek-V3.2, the DSA layers of "
+                "Kimi-K3.1) or the DeepSeek-V4 ratio-4 pool. MiniMax pools are not "
                 "supported yet."
             )
         # Exclusive placement: a page in the device pool holds a host slot only
@@ -546,11 +548,10 @@ class HiPageCoordinator(HiSparseCoordinator):
             allocator._hs_el if isinstance(allocator, HiPageAllocatorMixin) else None
         )
         if self.enable_resident and self.hs_el is None:
-            # A wrapper pool (hybrid-linear) hides the inner pool's ranges from the
-            # allocator, which would then never grow them.
+            # An allocator that does not see the pool's ranges would never grow them.
             raise ValueError(
-                "SGLANG_HISPARSE_PAGED needs the allocator to hold the HiPage pool "
-                "itself, not a wrapper around it."
+                "SGLANG_HISPARSE_PAGED needs an allocator that holds the HiPage "
+                "pool's mapped ranges."
             )
         self.hs_el_stats = [
             0,
@@ -1713,9 +1714,18 @@ class HiPageCoordinator(HiSparseCoordinator):
                 req_pool_indices, compressed_seq_lens, top_k_result, layer_id
             )
         if self.enable_resident:
-            locs = self.paging.redirect(locs, layer_id)
-            locs = self.paging.read_through_row_cache(locs, layer_id)
+            # The paging tables are indexed by the pool's layers.
+            pool_layer = self.pool_layer_of(layer_id)
+            locs = self.paging.redirect(locs, pool_layer)
+            locs = self.paging.read_through_row_cache(locs, pool_layer)
         return locs
+
+    def pool_layer_of(self, layer_id: int) -> int:
+        """The KV pool's layer of a model layer id: a hybrid linear-attention
+        model (Kimi-K3.1) keeps only its DSA layers in the pool."""
+        if self._pool_layer_index is None:
+            return layer_id
+        return self._pool_layer_index[layer_id]
 
 
 def check_dsv4_paged_supported(*, num_draft_tokens: int) -> None:

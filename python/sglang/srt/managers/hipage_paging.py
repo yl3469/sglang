@@ -306,6 +306,13 @@ class HiPagePagingManager:
         # plans whose hits the redirect's kernel marked, plans that marked themselves
         self.rc_plans = [0, 0]
         rc = max(0, int(envs.SGLANG_HISPARSE_PAGED_ROWCACHE_ROWS.get()))
+        if rc and not coordinator.enable_prefetch and self._geo.rowcache_needs_prefetch:
+            # Kimi-K3.1: every DSA layer runs its own indexer.
+            logger.warning(
+                "HiSparse paged: SGLANG_HISPARSE_PAGED_ROWCACHE_ROWS is ignored: the "
+                "host-row cache needs layers that share a selection, and this model "
+                "has none."
+            )
         if rc and (
             coordinator.enable_prefetch or not self._geo.rowcache_needs_prefetch
         ):
