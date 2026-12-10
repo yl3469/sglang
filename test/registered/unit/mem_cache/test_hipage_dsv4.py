@@ -638,7 +638,7 @@ class TestPagedDSV4RowCache(CustomTestCase):
         )
         paging._row = paging._geo.row_stride
         paging._rc_blocks = 2
-        paging._layer_k = [0, 1]
+        paging._layer_k = [(0,), (1,)]
         paging.gptrs = torch.zeros((2, 1), dtype=torch.int64)
         paging.rc_src = paging.rc_dst = torch.zeros((2, 8), dtype=torch.int32)
         paging.rc_total = torch.zeros((2, 1), dtype=torch.int32)

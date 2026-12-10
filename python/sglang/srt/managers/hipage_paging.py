@@ -148,11 +148,13 @@ class HiPagePagingManager:
         self._row = int(self._geo.row_stride)
         va = coordinator.mem_pool_device._hs_va
         self.host_row0 = int(va.host_row0(0))
+        # Every region of the range: one per layer, or one per tensor of a layer (MiniMax-M3: all K regions, then
+        # all V regions). A slot names the same row in each of them.
         if self.host_row0 % P or any(
             int(va.host_row0(i)) != self.host_row0 for i in range(va.layer_num)
         ):
             raise ValueError(
-                "HiSparse paged: the layers' host rows must start at one page-aligned row index"
+                "HiSparse paged: the host rows of every region of the range must start at one page-aligned row index"
             )
         self.num_device_pages = (
             coordinator.hs_el["k_max"] + P
@@ -321,10 +323,6 @@ class HiPagePagingManager:
                 raise RuntimeError(
                     "HiSparse paged: the row cache copies 8-byte words; the KV page size is not a multiple of 8"
                 )
-            if tpl != 1:
-                raise RuntimeError(
-                    "HiSparse paged: the row cache copies one tensor per layer"
-                )
             alloc_ = coordinator.token_to_kv_pool_allocator
             # like a buffer, the scratch rows are not reachable through the logical map: below the band
             top = coordinator.hs_el["k_min"] + coordinator.page_size
@@ -376,10 +374,14 @@ class HiPagePagingManager:
             )  # rows: hits, installed, read in place
             self._rc_logged = (0, 0, 0)
             fill = [0] * G
-            self._layer_k = []  # a layer's column in gptrs
+            # A layer's columns in gptrs, one per tensor (MiniMax-M3: K, then V), as the group's pointer columns
+            # were filled above.
+            self._layer_k = []
             for layer, gg in enumerate(self._layer_group):
-                self._layer_k.append(gg * self._lmax + fill[gg])
-                fill[gg] += 1
+                self._layer_k.append(
+                    tuple(gg * self._lmax + fill[gg] + t for t in range(tpl))
+                )
+                fill[gg] += tpl
             # load the kernels now (HBM has room): a plan over one slot that is not a host row, an empty install
             z1 = torch.full((1,), -1, dtype=torch.int32, device=device)
             self._rc_plan(z1, 0)
@@ -1400,8 +1402,14 @@ class HiPagePagingManager:
         return out_a.view(slots.shape), out_r.view(slots.shape)
 
     def _rc_copy(self, g: int, layer_id: int, inline: bool = False) -> None:
-        """Install group g's planned rows in `layer_id`. On the stream that is current. inline: the indexer layer's
-        own copy, which nothing overlaps: four times the programs of the side-stream copies."""
+        """Install group g's planned rows in `layer_id`, in each of its tensors. On the stream that is current.
+        inline: the indexer layer's own copy, which nothing overlaps: four times the programs of the side-stream
+        copies."""
+        for column in self._layer_k[layer_id]:
+            self._rc_copy_column(g, column, inline)
+
+    def _rc_copy_column(self, g: int, column: int, inline: bool) -> None:
+        """_rc_copy for one tensor of a layer: its column in gptrs."""
         row = self._row
         nb = self._rc_blocks * (4 if inline else 1)
         if self._geo.row_copy == "dsv4_split":
@@ -1410,7 +1418,7 @@ class HiPagePagingManager:
             val_w = DSV4_VALUE_BYTES // 8
             paging_kernels.row_cache_copy_dsv4[(nb,)](
                 self.gptrs,
-                self._layer_k[layer_id],
+                column,
                 self.rc_src[g],
                 self.rc_dst[g],
                 self.rc_total[g],
@@ -1426,7 +1434,7 @@ class HiPagePagingManager:
             return
         paging_kernels.row_cache_copy[(nb,)](
             self.gptrs,
-            self._layer_k[layer_id],
+            column,
             self.rc_src[g],
             self.rc_dst[g],
             self.rc_total[g],
