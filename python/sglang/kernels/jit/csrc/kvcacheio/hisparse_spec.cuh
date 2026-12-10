@@ -1,12 +1,15 @@
 #pragma once
 
 // Multi-step speculative HiSparse cache-management kernels.
-// DSv4 cache transfer remains in hisparse.cuh.
+// DSv4 cache transfer remains in hisparse.cuh; IS_DSV4_LAYOUT below copies rows of
+// the DeepSeek-V4 page-padded ratio-4 layout with its row helper.
 
 #include <sgl_kernel/tensor.h>  // TensorMatcher and symbolic tensor validation
 #include <sgl_kernel/utils.h>   // RuntimeCheck and host utilities
 
 #include <sgl_kernel/utils.cuh>  // LaunchKernel and PDL helpers
+
+#include <sgl_kernel/deepseek_v4/kvcacheio.cuh>  // device::hisparse::transfer_item
 
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
@@ -377,6 +380,30 @@ __device__ __forceinline__ int first_set_lane(BallotMask mask) {
 #endif
 }
 
+// Copy one row host->device with the whole warp. Linear rows of ITEM_SIZE_BYTES,
+// or (IS_DSV4_LAYOUT) a DeepSeek-V4 ratio-4 row: its 576 value bytes and 8 scale
+// bytes at their places in the 64-row page of both buffers.
+template <int ITEM_SIZE_BYTES, bool IS_DSV4_LAYOUT>
+__device__ __forceinline__ void copy_spec_row(
+    int lane_id,
+    const char* __restrict__ host_base,
+    int64_t host_row_bytes,
+    void* __restrict__ device_buffer_k,
+    int64_t src_loc,
+    int32_t dst_loc) {
+  if constexpr (IS_DSV4_LAYOUT) {
+    device::hisparse::transfer_item(
+        /*dst_cache=*/device_buffer_k,
+        /*src_cache=*/const_cast<char*>(host_base),
+        /*dst_index=*/dst_loc,
+        /*src_index=*/static_cast<int32_t>(src_loc));
+  } else {
+    const auto src_k = host_base + src_loc * host_row_bytes;
+    auto dst_k = static_cast<char*>(device_buffer_k) + static_cast<int64_t>(dst_loc) * ITEM_SIZE_BYTES;
+    transfer_item_warp<ITEM_SIZE_BYTES>(lane_id, src_k, dst_k);
+  }
+}
+
 template <int HOT_BUFFER_SIZE>
 __device__ __forceinline__ bool try_get_extra_page_device_loc(
     int32_t token_idx,
@@ -430,7 +457,8 @@ template <
     bool RecordMissPlan,
     bool PassThroughDeviceLocs,
     bool LateBoundHostBase,
-    int WORKSPACE_CAPACITY>
+    int WORKSPACE_CAPACITY,
+    bool IS_DSV4_LAYOUT>
 __global__ void load_cache_to_device_buffer_spec_gather_kernel(
     const int32_t* __restrict__ top_k_tokens,
     int32_t* __restrict__ device_buffer_tokens,
@@ -633,9 +661,8 @@ __global__ void load_cache_to_device_buffer_spec_gather_kernel(
           miss_dst_out[bid * plan_stride + copy_miss_idx] = copy_loc;
         }
       }
-      const auto src_k = host_base + copy_src_loc * host_row_bytes;
-      auto dst_k = static_cast<char*>(device_buffer_k) + static_cast<int64_t>(copy_loc) * ITEM_SIZE_BYTES;
-      transfer_item_warp<ITEM_SIZE_BYTES>(lane_id, src_k, dst_k);
+      copy_spec_row<ITEM_SIZE_BYTES, IS_DSV4_LAYOUT>(
+          lane_id, host_base, host_row_bytes, device_buffer_k, copy_src_loc, copy_loc);
     }
     copy_mask &= ~(static_cast<BallotMask>(1) << owner_lane);
   }
@@ -649,7 +676,8 @@ template <
     bool RecordMissPlan,
     bool USE_PDL,
     bool LateBoundHostBase,
-    int WORKSPACE_CAPACITY>
+    int WORKSPACE_CAPACITY,
+    bool IS_DSV4_LAYOUT>
 __global__ void load_cache_to_device_buffer_spec_commit_kernel(
     const int32_t* __restrict__ top_k_tokens,
     int32_t* __restrict__ top_k_device_locs,
@@ -922,9 +950,8 @@ __global__ void load_cache_to_device_buffer_spec_commit_kernel(
             miss_dst_out[bid * plan_stride + miss_idx] = dst_loc;
           }
         }
-        const auto src_k = host_base + src_loc * host_row_bytes;
-        auto dst_k = static_cast<char*>(device_buffer_k) + static_cast<int64_t>(dst_loc) * ITEM_SIZE_BYTES;
-        transfer_item_warp<ITEM_SIZE_BYTES>(lane_id, src_k, dst_k);
+        copy_spec_row<ITEM_SIZE_BYTES, IS_DSV4_LAYOUT>(
+            lane_id, host_base, host_row_bytes, device_buffer_k, src_loc, dst_loc);
       }
       copy_mask &= ~(static_cast<BallotMask>(1) << owner_lane);
     }
@@ -991,7 +1018,8 @@ template <
     bool USE_PDL,
     bool PassThroughDeviceLocs = false,
     bool LateBoundHostBase = false,
-    int WORKSPACE_CAPACITY = NUM_STEPS * NUM_TOP_K>
+    int WORKSPACE_CAPACITY = NUM_STEPS * NUM_TOP_K,
+    bool IS_DSV4_LAYOUT = false>
 void load_cache_to_device_buffer_spec(
     tvm::ffi::TensorView top_k_tokens,
     tvm::ffi::TensorView device_buffer_tokens,
@@ -1016,7 +1044,12 @@ void load_cache_to_device_buffer_spec(
   using namespace host;
 
   static_assert(NUM_STEPS >= 1 && NUM_STEPS <= 8, "HiSparse speculative swap requires 1-8 steps.");
-  static_assert(NUM_TOP_K >= 1024, "HiSparse speculative swap requires top_k >= 1024.");
+  // The occurrence-to-warp mapping needs no minimum top_k; 512 (DeepSeek-V4-Flash)
+  // is the smallest one the byte-exact tests cover.
+  static_assert(NUM_TOP_K >= 512, "HiSparse speculative swap requires top_k >= 512.");
+  static_assert(
+      !IS_DSV4_LAYOUT || !LateBoundHostBase,
+      "the DeepSeek-V4 row layout needs its own host pool, not a late-bound one.");
   static_assert(NUM_STEPS * NUM_TOP_K <= 16384, "HiSparse speculative swap supports at most 16384 occurrences.");
   static_assert(
       WORKSPACE_CAPACITY >= NUM_STEPS * NUM_TOP_K && WORKSPACE_CAPACITY <= 16384,
@@ -1124,7 +1157,8 @@ void load_cache_to_device_buffer_spec(
           RecordMissPlan,
           PassThroughDeviceLocs,
           LateBoundHostBase,
-          WORKSPACE_CAPACITY>,
+          WORKSPACE_CAPACITY,
+          IS_DSV4_LAYOUT>,
       static_cast<const int32_t*>(top_k_tokens.data_ptr()),
       static_cast<int32_t*>(device_buffer_tokens.data_ptr()),
       static_cast<const int64_t*>(host_cache_locs.data_ptr()),
@@ -1160,7 +1194,8 @@ void load_cache_to_device_buffer_spec(
               RecordMissPlan,
               USE_PDL,
               LateBoundHostBase,
-              WORKSPACE_CAPACITY>,
+              WORKSPACE_CAPACITY,
+              IS_DSV4_LAYOUT>,
           static_cast<const int32_t*>(top_k_tokens.data_ptr()),
           static_cast<int32_t*>(top_k_device_locs.data_ptr()),
           static_cast<int32_t*>(device_buffer_tokens.data_ptr()),

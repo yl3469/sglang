@@ -48,8 +48,9 @@ def _jit_spec_module(
     pass_through_device_locs: bool = False,
     late_bound_host_base: bool = False,
     workspace_capacity: int | None = None,
+    is_dsv4_layout: bool = False,
 ) -> Module:
-    template_args = make_cpp_args(
+    args = [
         block_size,
         num_top_k,
         hot_buffer_size,
@@ -60,7 +61,10 @@ def _jit_spec_module(
         pass_through_device_locs,
         late_bound_host_base,
         workspace_capacity if workspace_capacity is not None else num_steps * num_top_k,
-    )
+    ]
+    if is_dsv4_layout:  # (only then: the other instantiations keep their names)
+        args.append(True)
+    template_args = make_cpp_args(*args)
     return load_jit(
         "hisparse_spec",
         *template_args,
@@ -77,6 +81,10 @@ def _jit_spec_module(
 # Mirrors the static_asserts in kvcacheio/hisparse_spec.cuh.
 SPEC_SWAP_MAX_STEPS = 8
 SPEC_SWAP_MAX_OCCURRENCES = 16384
+SPEC_SWAP_MIN_TOP_K = 512
+# A DeepSeek-V4 ratio-4 row: 576 value bytes and 8 scale bytes, at their places in
+# a page-padded 64-row page (sgl_kernel/deepseek_v4/kvcacheio.cuh).
+DSV4_SPEC_ROW_BYTES = 576 + 8
 
 
 def load_cache_to_device_buffer_spec_mla(
@@ -97,6 +105,7 @@ def load_cache_to_device_buffer_spec_mla(
     miss_count: torch.Tensor | None = None,
     device_locs: torch.Tensor | None = None,
     host_binding: torch.Tensor | None = None,
+    is_dsv4_layout: bool = False,
 ) -> None:
     """Resolve all speculative steps and swap unique misses in one launch pair.
 
@@ -107,6 +116,9 @@ def load_cache_to_device_buffer_spec_mla(
     ``device_locs`` enables resident KV passthrough and single-step draft calls
     using the same hot/scratch state. ``host_binding`` supplies the runtime
     [host base address, row stride in bytes] for the shared HiCache host pool.
+
+    ``is_dsv4_layout``: host and device buffers are DeepSeek-V4 ratio-4 pages
+    ([pages, 37440] bytes, 64 rows each, values then scales), addressed by row.
     """
     _, num_steps, num_top_k = top_k_tokens.shape
     if not 2 <= num_steps <= SPEC_SWAP_MAX_STEPS and not (
@@ -119,6 +131,14 @@ def load_cache_to_device_buffer_spec_mla(
     hot_buffer_size = state.cache_policy.size(1)
     page_size = device_buffer_tokens.size(1) - hot_buffer_size
     item_size_bytes = device_buffer.stride(0) * device_buffer.element_size()
+    if is_dsv4_layout:
+        if host_binding is not None or device_locs is not None:
+            raise ValueError(
+                "The DeepSeek-V4 row layout takes its own host pool and no resident "
+                "pass-through."
+            )
+        # Rows are addressed inside the page; the width only names the kernel.
+        item_size_bytes = DSV4_SPEC_ROW_BYTES
     if host_cache is None and host_binding is None:
         raise ValueError(
             "HiSparse swap requires a host cache or a late-bound host address."
@@ -142,7 +162,13 @@ def load_cache_to_device_buffer_spec_mla(
         or host_binding.device != device_buffer.device
     ):
         raise ValueError("host_binding must be a contiguous GPU int64 pair.")
-    if host_binding is None and (
+    if is_dsv4_layout:
+        if (
+            host_cache.stride(0) * host_cache.element_size()
+            != device_buffer.stride(0) * device_buffer.element_size()
+        ):
+            raise ValueError("Host and device DeepSeek-V4 page widths must match.")
+    elif host_binding is None and (
         host_cache.stride(0) * host_cache.element_size() != item_size_bytes
     ):
         raise ValueError("Host and device KV row widths must match.")
@@ -195,6 +221,7 @@ def load_cache_to_device_buffer_spec_mla(
         host_binding is not None,
         # Draft and verification reuse metadata without changing its hash layout.
         min(SPEC_SWAP_MAX_OCCURRENCES, state.scratch_state.size(1) // 5),
+        is_dsv4_layout,
     )
     empty_device = torch.empty(0, device=device_buffer.device)
 
@@ -326,7 +353,8 @@ def transfer_cache_dsv4_mla(
     dst_indices: torch.Tensor,
     block_size: int = 1024,
 ) -> None:
-    """Transfer DSv4 C4 tokens between page-padded C4 buffers."""
+    """Transfer DSv4 C4 tokens between page-padded C4 buffers. An item whose
+    source or destination index is negative is skipped."""
     module = _jit_dsv4_transfer_module(block_size)
     module.transfer_cache_dsv4_mla(
         src_ptrs,

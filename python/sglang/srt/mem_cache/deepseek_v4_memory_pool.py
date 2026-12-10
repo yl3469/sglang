@@ -518,6 +518,22 @@ class HiSparseC4DevicePool(HiSparseDevicePoolMappingMixin, DeepSeekV4SingleKVPoo
             super().translate_loc_to_hisparse_device(compressed_indices).to(torch.int32)
         )
 
+    def transfer_values_on_device(
+        self, dst_indices: torch.Tensor, src_indices: torch.Tensor
+    ) -> None:
+        """Copy ratio-4 rows between device slots in every layer (the speculative
+        commit), without remapping. A negative entry on either side is skipped."""
+        if src_indices.numel() == 0:
+            return
+        from sglang.kernels.ops.kvcache.hisparse import transfer_cache_dsv4_mla
+
+        transfer_cache_dsv4_mla(
+            src_ptrs=self.data_ptrs,
+            dst_ptrs=self.data_ptrs,
+            src_indices=src_indices.to(torch.int64),
+            dst_indices=dst_indices.to(torch.int64),
+        )
+
     def set_key_buffer(
         self,
         layer_id: int,

@@ -14,7 +14,7 @@ from sglang.srt.utils import is_npu, is_xpu
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=120, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_cuda_ci(est_time=200, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or is_npu() or is_xpu(),
@@ -788,6 +788,463 @@ def test_shared_hicache_union_deduplicates_and_preserves_resident_kv(
                 device[selected_output[batch][valid].long()].cpu(),
                 host[selected[batch][valid].long().cpu()],
             )
+
+
+# DeepSeek-V4 ratio-4 rows (is_dsv4_layout): host and device buffers are pages of 64
+# rows, 37440 bytes each: the 64 rows' 576 value bytes, then their 8 scale bytes,
+# then 64 padding bytes. A row is addressed by its slot; only its 584 bytes move.
+DSV4_PAGE_ROWS = 64
+DSV4_PAGE_BYTES = 37440
+DSV4_VALUE_BYTES = 576
+DSV4_SCALE_BYTES = 8
+DSV4_ROW_BYTES = DSV4_VALUE_BYTES + DSV4_SCALE_BYTES
+DSV4_PAD = 0xEE
+
+
+def _dsv4_row_offsets(rows: torch.Tensor) -> torch.Tensor:
+    """Byte offsets [len(rows), 584] of rows in a flat page-padded buffer."""
+    rows = rows.to(torch.int64).view(-1, 1)
+    base = (rows // DSV4_PAGE_ROWS) * DSV4_PAGE_BYTES
+    slot = rows % DSV4_PAGE_ROWS
+    arange = torch.arange(DSV4_ROW_BYTES, dtype=torch.int64, device=rows.device)
+    value = base + slot * DSV4_VALUE_BYTES + arange[:DSV4_VALUE_BYTES]
+    scale = (
+        base
+        + DSV4_PAGE_ROWS * DSV4_VALUE_BYTES
+        + slot * DSV4_SCALE_BYTES
+        + arange[:DSV4_SCALE_BYTES]
+    )
+    return torch.cat((value, scale), dim=1)
+
+
+def _dsv4_pattern(rows: torch.Tensor, salt: int = 0) -> torch.Tensor:
+    """The bytes of host row r: distinct per row and byte position."""
+    rows = rows.to(torch.int64).view(-1, 1)
+    arange = torch.arange(DSV4_ROW_BYTES, dtype=torch.int64, device=rows.device)
+    return ((rows * 131 + arange * 7 + 3 + salt) % 251).to(torch.uint8)
+
+
+def _dsv4_read(buffer: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+    offsets = _dsv4_row_offsets(rows.to(buffer.device))
+    return buffer.view(-1)[offsets.flatten()].view(-1, DSV4_ROW_BYTES)
+
+
+def _dsv4_write(buffer: torch.Tensor, rows: torch.Tensor, data: torch.Tensor) -> None:
+    offsets = _dsv4_row_offsets(rows.to(buffer.device))
+    buffer.view(-1)[offsets.flatten()] = data.to(buffer.device).flatten()
+
+
+def _make_dsv4_state(
+    *,
+    num_reqs: int,
+    hot_buffer_size: int,
+    scratch_size: int,
+    seq_len: int,
+    metadata_occurrences: int,
+) -> _SwapState:
+    """The swap's state over page-padded V4 buffers. Request r's buffer (hot rows,
+    then the 64-slot extra page) and scratch are one run of device slots after the
+    sink page; host row t holds row position t."""
+    buffer_size = hot_buffer_size + DSV4_PAGE_ROWS
+    per_req = buffer_size + scratch_size
+    request_bases = (
+        DSV4_PAGE_ROWS
+        + torch.arange(num_reqs, dtype=torch.int32, device=DEVICE).view(-1, 1) * per_req
+    )
+    device_buffer_tokens = torch.full(
+        (num_reqs, buffer_size), -1, dtype=torch.int32, device=DEVICE
+    )
+    device_buffer_tokens[:, :hot_buffer_size] = torch.arange(
+        hot_buffer_size, dtype=torch.int32, device=DEVICE
+    )
+    device_buffer_locs = (
+        request_bases
+        + torch.arange(buffer_size, dtype=torch.int32, device=DEVICE).view(1, -1)
+    ).contiguous()
+    scratch_locs = (
+        request_bases
+        + buffer_size
+        + torch.arange(scratch_size, dtype=torch.int32, device=DEVICE).view(1, -1)
+    ).contiguous()
+    device_pages = -(-(DSV4_PAGE_ROWS + num_reqs * per_req) // DSV4_PAGE_ROWS)
+    device_buffer = torch.full(
+        (device_pages, DSV4_PAGE_BYTES), DSV4_PAD, dtype=torch.uint8, device=DEVICE
+    )
+    host_pages = -(-seq_len // DSV4_PAGE_ROWS)
+    host_rows = torch.arange(seq_len, dtype=torch.int64)
+    host_cache = torch.full(
+        (host_pages, DSV4_PAGE_BYTES), 0x55, dtype=torch.uint8
+    ).pin_memory()
+    _dsv4_write(host_cache, host_rows, _dsv4_pattern(host_rows))
+    host_cache_locs = (
+        torch.arange(seq_len, dtype=torch.int64, device=DEVICE)
+        .view(1, -1)
+        .repeat(num_reqs, 1)
+        .contiguous()
+    )
+    hot_rows = torch.arange(hot_buffer_size, dtype=torch.int64)
+    for req in range(num_reqs):
+        _dsv4_write(
+            device_buffer,
+            device_buffer_locs[req, :hot_buffer_size],
+            _dsv4_pattern(hot_rows),
+        )
+    scratch_state = torch.full(
+        (num_reqs + 1, max(4 * num_reqs, 5 * metadata_occurrences)),
+        -1,
+        dtype=torch.int32,
+        device=DEVICE,
+    )
+    scratch_state[0].zero_()
+    swap_state = HiSparseSpecState(
+        cache_index=_make_cache_index(num_reqs, hot_buffer_size),
+        cache_policy=torch.zeros(
+            (num_reqs + 1, hot_buffer_size), dtype=torch.int32, device=DEVICE
+        ),
+        scratch_locs=scratch_locs,
+        scratch_state=scratch_state,
+    )
+    return _SwapState(
+        device_buffer_tokens=device_buffer_tokens,
+        device_buffer_locs=device_buffer_locs,
+        host_cache_locs=host_cache_locs,
+        host_cache=host_cache,
+        device_buffer=device_buffer,
+        swap_state=swap_state,
+    )
+
+
+def _run_dsv4_swap(
+    *,
+    top_k_tokens,
+    seq_lens,
+    state,
+    out=None,
+    req_pool_indices=None,
+    num_real_reqs=None,
+    **plan,
+):
+    if out is None:
+        out = torch.full_like(top_k_tokens, -1)
+    num_reqs = top_k_tokens.size(0)
+    if req_pool_indices is None:
+        req_pool_indices = torch.arange(num_reqs, dtype=torch.int64, device=DEVICE)
+    if num_real_reqs is None:
+        num_real_reqs = torch.tensor([num_reqs], dtype=torch.int32, device=DEVICE)
+    load_cache_to_device_buffer_spec_mla(
+        top_k_tokens=top_k_tokens,
+        device_buffer_tokens=state.device_buffer_tokens,
+        host_cache_locs=state.host_cache_locs,
+        device_buffer_locs=state.device_buffer_locs,
+        host_cache=state.host_cache,
+        device_buffer=state.device_buffer,
+        top_k_device_locs=out,
+        req_pool_indices=req_pool_indices,
+        seq_lens=seq_lens,
+        state=state.swap_state,
+        num_real_reqs=num_real_reqs,
+        is_dsv4_layout=True,
+        **plan,
+    )
+    return out
+
+
+def _assert_dsv4_rows(
+    state: _SwapState, out: torch.Tensor, tokens: torch.Tensor, seq_lens: torch.Tensor
+) -> None:
+    """Every selected position reads the bytes of its host row; the padding of
+    every device page is untouched."""
+    num_reqs, num_steps, _ = tokens.shape
+    lengths = seq_lens.view(num_reqs, num_steps, 1)
+    valid = (tokens >= 0) & (tokens < lengths)
+    assert torch.all(out[valid] >= 0).item()
+    assert torch.all(out[~valid] == -1).item()
+    torch.testing.assert_close(
+        _dsv4_read(state.device_buffer, out[valid]),
+        _dsv4_pattern(tokens[valid]),
+    )
+    assert torch.all(
+        state.device_buffer[:, DSV4_PAGE_ROWS * DSV4_ROW_BYTES :] == DSV4_PAD
+    ).item()
+
+
+def _dsv4_round(num_steps, top_k, hot, round_idx, seq_len, generator):
+    """One verify round: a hit core from the hot buffer, misses shared by every
+    step, and misses of each step's own."""
+    shared_misses = top_k // 8
+    own_misses = top_k // 16
+    core = top_k - shared_misses - own_misses
+    hits = torch.randperm(hot, generator=generator)[:core]
+    shared = (
+        hot + torch.randperm(seq_len - hot - 4096, generator=generator)[:shared_misses]
+    )
+    steps = []
+    for step in range(num_steps):
+        own = (
+            seq_len
+            - 4096
+            + (round_idx * num_steps + step) * own_misses
+            + torch.arange(own_misses)
+        ) % (seq_len - hot) + hot
+        steps.append(torch.cat((hits, shared, own)))
+    return torch.stack(steps).to(torch.int32).unsqueeze(0).to(DEVICE).contiguous()
+
+
+@pytest.mark.parametrize("num_steps", [2, 3, 4, 8])
+@pytest.mark.parametrize("hot", [1024, 4096])
+def test_dsv4_rows_swap_byte_exact_at_top_k_512(num_steps, hot):
+    """DeepSeek-V4-Flash selects 512 rows. Several rounds on one request (the commit
+    kernel rotates rows between the hot buffer and the scratch): every selected
+    position reads its host row's 576 value and 8 scale bytes, a position selected
+    by several steps is copied once, and no page padding is written."""
+    top_k, seq_len = 512, 4 * hot + 8192
+    scratch = min(num_steps * top_k, max(1024, num_steps * top_k - hot))
+    state = _make_dsv4_state(
+        num_reqs=1,
+        hot_buffer_size=hot,
+        scratch_size=scratch,
+        seq_len=seq_len,
+        metadata_occurrences=num_steps * top_k,
+    )
+    generator = torch.Generator().manual_seed(num_steps * 100 + hot)
+    seq_lens = torch.full((num_steps,), seq_len, dtype=torch.int32, device=DEVICE)
+    for round_idx in range(4):
+        tokens = _dsv4_round(num_steps, top_k, hot, round_idx, seq_len, generator)
+        out = _run_dsv4_swap(top_k_tokens=tokens, seq_lens=seq_lens, state=state)
+        torch.cuda.synchronize()
+        _assert_dsv4_rows(state, out, tokens, seq_lens)
+        assert int(out[0].unique().numel()) == int(tokens[0].unique().numel())
+
+
+def test_dsv4_every_occurrence_a_distinct_miss_at_eight_steps():
+    """Eight steps of 512 distinct rows, none hot: hot buffer plus scratch (1024 +
+    3072, the manager's sizing) hold exactly the round."""
+    num_steps, top_k, hot = 8, 512, 1024
+    state = _make_dsv4_state(
+        num_reqs=1,
+        hot_buffer_size=hot,
+        scratch_size=num_steps * top_k - hot,
+        seq_len=8192,
+        metadata_occurrences=num_steps * top_k,
+    )
+    tokens = (
+        hot
+        + torch.arange(num_steps * top_k, dtype=torch.int32, device=DEVICE).view(
+            1, num_steps, top_k
+        )
+    ).contiguous()
+    seq_lens = torch.full((num_steps,), 8192, dtype=torch.int32, device=DEVICE)
+    out = _run_dsv4_swap(top_k_tokens=tokens, seq_lens=seq_lens, state=state)
+    torch.cuda.synchronize()
+    _assert_dsv4_rows(state, out, tokens, seq_lens)
+    assert int(state.swap_state.scratch_state[0, 0].item()) == num_steps * top_k
+    assert int(out.unique().numel()) == num_steps * top_k
+
+
+def test_dsv4_extra_page_rows_are_read_in_place():
+    """A verify round of a request longer than its hot buffer: the newest committed
+    row sits in extra column dbs and each step's closed row in column dbs + 1 + j,
+    on device only (no host row). They are read where they are, not from host,
+    and an extra column marked empty (-1) is never matched."""
+    num_steps, top_k, hot = 4, 512, 1024
+    seq_len = 6000  # rows committed before the round
+    state = _make_dsv4_state(
+        num_reqs=1,
+        hot_buffer_size=hot,
+        scratch_size=1024,
+        seq_len=seq_len + num_steps,
+        metadata_occurrences=num_steps * top_k,
+    )
+    # Rows at or past the round's start are not on host.
+    state.host_cache_locs[0, seq_len:] = -1
+    newest = seq_len - 1
+    state.device_buffer_tokens[0, hot] = newest
+    # Steps 1 and 3 close rows seq_len and seq_len + 1; steps 0 and 2 close none.
+    closed = {1: seq_len, 3: seq_len + 1}
+    for j in range(num_steps):
+        state.device_buffer_tokens[0, hot + 1 + j] = closed.get(j, -1)
+    extra = torch.tensor([hot] + [hot + 1 + j for j in closed], device=DEVICE)
+    extra_rows = torch.tensor([newest] + list(closed.values()), dtype=torch.int64)
+    _dsv4_write(
+        state.device_buffer,
+        state.device_buffer_locs[0, extra],
+        _dsv4_pattern(extra_rows, salt=17),  # device-only bytes
+    )
+    # Step j sees rows below seq_len (+1 after step 1, +2 after step 3).
+    lengths = [seq_len, seq_len + 1, seq_len + 1, seq_len + 2]
+    seq_lens = torch.tensor(lengths, dtype=torch.int32, device=DEVICE)
+    base = torch.arange(top_k - 3, dtype=torch.int32) * 7 % seq_len
+    tokens = torch.stack(
+        [
+            torch.cat(
+                (
+                    base,
+                    torch.tensor([newest, seq_len, seq_len + 1], dtype=torch.int32),
+                )
+            )
+            for _ in range(num_steps)
+        ]
+    )
+    tokens = tokens.unsqueeze(0).to(DEVICE).contiguous()
+    out = _run_dsv4_swap(top_k_tokens=tokens, seq_lens=seq_lens, state=state)
+    torch.cuda.synchronize()
+    for j in range(num_steps):
+        assert int(out[0, j, -3]) == int(state.device_buffer_locs[0, hot])
+        if lengths[j] > seq_len:
+            assert int(out[0, j, -2]) == int(state.device_buffer_locs[0, hot + 2])
+        else:
+            assert int(out[0, j, -2]) == -1
+        if lengths[j] > seq_len + 1:
+            assert int(out[0, j, -1]) == int(state.device_buffer_locs[0, hot + 4])
+        else:
+            assert int(out[0, j, -1]) == -1
+    in_place = out[0, :, -3:]
+    in_place_rows = tokens[0, :, -3:]
+    keep = in_place >= 0
+    torch.testing.assert_close(
+        _dsv4_read(state.device_buffer, in_place[keep]),
+        _dsv4_pattern(in_place_rows[keep], salt=17),
+    )
+    torch.testing.assert_close(
+        _dsv4_read(state.device_buffer, out[0, :, :-3]),
+        _dsv4_pattern(tokens[0, :, :-3]),
+    )
+
+
+def test_dsv4_zero_length_request_keeps_its_rows_and_scratch():
+    """A request with length zero in every step (resident under paging) selects,
+    copies and rotates nothing, next to one that swaps."""
+    num_steps, top_k, hot = 4, 512, 1024
+    state = _make_dsv4_state(
+        num_reqs=2,
+        hot_buffer_size=hot,
+        scratch_size=1024,
+        seq_len=8192,
+        metadata_occurrences=num_steps * top_k,
+    )
+    tokens = (
+        ((torch.arange(top_k, dtype=torch.int32, device=DEVICE) * 13 + 600) % 8192)
+        .view(1, 1, -1)
+        .repeat(2, num_steps, 1)
+        .contiguous()
+    )
+    seq_lens = torch.full((2 * num_steps,), 8192, dtype=torch.int32, device=DEVICE)
+    seq_lens[:num_steps] = 0
+    buffer_before = state.device_buffer.clone()
+    tokens_before = state.device_buffer_tokens[0].clone()
+    scratch_before = state.swap_state.scratch_locs[0].clone()
+    out = _run_dsv4_swap(top_k_tokens=tokens, seq_lens=seq_lens, state=state)
+    torch.cuda.synchronize()
+    assert torch.all(out[0] == -1).item()
+    torch.testing.assert_close(state.device_buffer_tokens[0], tokens_before)
+    torch.testing.assert_close(state.swap_state.scratch_locs[0], scratch_before)
+    rows0 = torch.cat((state.device_buffer_locs[0], state.swap_state.scratch_locs[0]))
+    torch.testing.assert_close(
+        _dsv4_read(state.device_buffer, rows0), _dsv4_read(buffer_before, rows0)
+    )
+    _assert_dsv4_rows(state, out[1:], tokens[1:], seq_lens[num_steps:])
+
+
+def test_dsv4_cuda_graph_replay_and_recorded_plan():
+    """Captured in a CUDA graph, replays resolve the same rows; the recorded miss
+    plan replays into a shared-index layer's page-padded buffer."""
+    num_steps, top_k, hot = 4, 512, 1024
+    state = _make_dsv4_state(
+        num_reqs=1,
+        hot_buffer_size=hot,
+        scratch_size=1024,
+        seq_len=16384,
+        metadata_occurrences=num_steps * top_k,
+    )
+    generator = torch.Generator().manual_seed(5)
+    tokens = _dsv4_round(num_steps, top_k, hot, 0, 16384, generator)
+    seq_lens = torch.full((num_steps,), 16384, dtype=torch.int32, device=DEVICE)
+    plan = dict(
+        miss_src=torch.full(
+            (1, num_steps * top_k), -1, dtype=torch.int64, device=DEVICE
+        ),
+        miss_dst=torch.full(
+            (1, num_steps * top_k), -1, dtype=torch.int32, device=DEVICE
+        ),
+        miss_count=torch.full((1,), -1, dtype=torch.int32, device=DEVICE),
+    )
+    out = _run_dsv4_swap(top_k_tokens=tokens, seq_lens=seq_lens, state=state, **plan)
+    torch.cuda.synchronize()
+    _assert_dsv4_rows(state, out, tokens, seq_lens)
+    count = int(plan["miss_count"].item())
+    assert count == int(tokens[0][tokens[0] >= hot].unique().numel())
+    shared = torch.full_like(state.device_buffer, DSV4_PAD)
+    copy_cache_planned_mla(
+        **plan,
+        num_real_reqs=torch.ones(1, dtype=torch.int32, device=DEVICE),
+        host_cache=state.host_cache,
+        device_buffer=shared,
+        item_size_bytes=DSV4_PAGE_BYTES,
+        is_dsv4_layout=True,
+    )
+    torch.cuda.synchronize()
+    dst = plan["miss_dst"][0, :count]
+    torch.testing.assert_close(
+        _dsv4_read(shared, dst), _dsv4_pattern(plan["miss_src"][0, :count])
+    )
+
+    graph_out = torch.full_like(tokens, -1)
+    req_pool_indices = torch.zeros(1, dtype=torch.int64, device=DEVICE)
+    num_real_reqs = torch.ones(1, dtype=torch.int32, device=DEVICE)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _run_dsv4_swap(
+            top_k_tokens=tokens,
+            seq_lens=seq_lens,
+            state=state,
+            out=graph_out,
+            req_pool_indices=req_pool_indices,
+            num_real_reqs=num_real_reqs,
+        )
+    for _ in range(3):
+        graph.replay()
+    torch.cuda.synchronize()
+    _assert_dsv4_rows(state, graph_out, tokens, seq_lens)
+
+
+def test_dsv4_row_copies_skip_masked_entries():
+    """transfer_cache_dsv4_mla, and the ratio-4 pool's device copy (the speculative
+    commit) on it, move a row's 584 bytes in every layer and skip an entry whose
+    source or destination is negative."""
+    from sglang.kernels.ops.kvcache.hisparse import transfer_cache_dsv4_mla
+    from sglang.srt.mem_cache.deepseek_v4_memory_pool import HiSparseC4DevicePool
+
+    pool = object.__new__(HiSparseC4DevicePool)
+    pool.kv_buffer = [
+        torch.full((4, DSV4_PAGE_BYTES), DSV4_PAD, dtype=torch.uint8, device=DEVICE)
+        for _ in range(3)
+    ]
+    for layer, buf in enumerate(pool.kv_buffer):
+        rows = torch.arange(4 * DSV4_PAGE_ROWS)
+        _dsv4_write(buf, rows, _dsv4_pattern(rows, salt=layer))
+    pool.data_ptrs = torch.tensor(
+        [b.data_ptr() for b in pool.kv_buffer], dtype=torch.uint64, device=DEVICE
+    )
+    before = [b.clone() for b in pool.kv_buffer]
+    src = torch.tensor([70, 71, 72, 130], device=DEVICE)
+    dst = torch.tensor([5, -1, 200, -1], device=DEVICE)
+    pool.transfer_values_on_device(dst_indices=dst, src_indices=src)
+    transfer_cache_dsv4_mla(
+        src_ptrs=pool.data_ptrs,
+        dst_ptrs=pool.data_ptrs,
+        src_indices=torch.tensor([-1, 140], dtype=torch.int64, device=DEVICE),
+        dst_indices=torch.tensor([9, 141], dtype=torch.int64, device=DEVICE),
+    )
+    torch.cuda.synchronize()
+    for layer, (buf, old) in enumerate(zip(pool.kv_buffer, before)):
+        expected = old.clone()
+        for s, d in ((70, 5), (72, 200), (140, 141)):
+            _dsv4_write(
+                expected,
+                torch.tensor([d]),
+                _dsv4_pattern(torch.tensor([s]), salt=layer),
+            )
+        torch.testing.assert_close(buf, expected)
 
 
 if __name__ == "__main__":

@@ -17,7 +17,7 @@ from sglang.srt.utils import is_npu, is_xpu
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_cuda_ci(est_time=90, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or is_npu() or is_xpu(),
@@ -331,6 +331,82 @@ class TestHiSparseSpecSwapEightSteps(CustomTestCase):
         torch.testing.assert_close(state.swap_state.cache_index[0], index_before[0])
         torch.testing.assert_close(state.device_buffer[:rows_per_req], rows_before)
         helpers._assert_output_matches_tokens(state, out[1], top_k_tokens[1])
+
+
+class TestHiSparseSpecSwapEightStepsTopK512(CustomTestCase):
+    """The speculative swap at DeepSeek-V4-Flash's top-k (512) with eight verify
+    positions and its 1024-row hot buffer: 4,096 occurrences, 3,072 scratch rows
+    (the manager's sizing). The swap required top_k >= 1024 before."""
+
+    TOP_K, HOT, PAGE, SCRATCH = 512, 1024, 64, 3072
+
+    def _state(self, helpers, num_reqs, seq_len):
+        return helpers._make_state(
+            num_reqs=num_reqs,
+            hot_buffer_size=self.HOT,
+            page_size=self.PAGE,
+            scratch_size=self.SCRATCH,
+            seq_len=seq_len,
+            item_words=1,
+            metadata_occurrences=NUM_STEPS * self.TOP_K,
+        )
+
+    def test_every_occurrence_a_distinct_miss(self):
+        helpers = _swap_helpers()
+        state = self._state(helpers, 1, 16384)
+        top_k_tokens = (
+            self.HOT
+            + torch.arange(NUM_STEPS * self.TOP_K, dtype=torch.int32, device="cuda")
+        ).view(1, NUM_STEPS, self.TOP_K)
+        seq_lens = torch.full((NUM_STEPS,), 16384, dtype=torch.int32, device="cuda")
+
+        out = helpers._run_swap(
+            top_k_tokens=top_k_tokens, seq_lens=seq_lens, state=state
+        )
+        torch.cuda.synchronize()
+
+        helpers._assert_output_matches_tokens(state, out, top_k_tokens)
+        self.assertEqual(int(out.unique().numel()), NUM_STEPS * self.TOP_K)
+
+    def test_rounds_that_need_nearly_every_hot_slot(self):
+        """Rounds whose union is about the hot buffer plus the scratch, two requests,
+        lengths that differ by step (a verify round's)."""
+        helpers = _swap_helpers()
+        seq_len, window = 16384, 6000
+        state = self._state(helpers, 2, seq_len)
+        generator = torch.Generator().manual_seed(6)
+        seq_lens = (
+            (
+                torch.tensor([seq_len - NUM_STEPS] * 2).view(2, 1)
+                + torch.arange(1, NUM_STEPS + 1)
+            )
+            .to(torch.int32)
+            .reshape(-1)
+            .cuda()
+        )
+        for round_idx, core in enumerate((500, 64, 0, 256, 0, 32, 0, 128)):
+            rows = []
+            for req in range(2):
+                low = (round_idx * 700 + req * 300) % (seq_len - NUM_STEPS - window)
+                perm = low + torch.randperm(window, generator=generator)
+                shared, rest = perm[:core], perm[core:]
+                own = self.TOP_K - core
+                rows.append(
+                    torch.stack(
+                        [
+                            torch.cat((shared, rest[step * own : (step + 1) * own]))
+                            for step in range(NUM_STEPS)
+                        ]
+                    )
+                )
+            top_k_tokens = torch.stack(rows).to(torch.int32).cuda().contiguous()
+            with self.subTest(round=round_idx, core=core):
+                out = helpers._run_swap(
+                    top_k_tokens=top_k_tokens, seq_lens=seq_lens, state=state
+                )
+                torch.cuda.synchronize()
+                self.assertTrue(torch.all(out >= 0).item())
+                helpers._assert_output_matches_tokens(state, out, top_k_tokens)
 
 
 if __name__ == "__main__":
