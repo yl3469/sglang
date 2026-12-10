@@ -20,6 +20,10 @@ from sglang.srt.layers.attention.minimax_sparse_ops.msa_plan import (
     build_msa_v1_page_table,
     msa_v1_qmul4_decode_capability,
 )
+from sglang.srt.mem_cache.hisparse_nvfp4_pages import (
+    device_page_table,
+    scatter_selected_pages,
+)
 from sglang.srt.mem_cache.minimax_m3_nvfp4_pool import MiniMaxM3Nvfp4KVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import get_parallel, get_spec
@@ -42,6 +46,13 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
             # This __init__ does not run the base's, so refuse HiPage here.
             self._check_hisparse_paged()
         self.token_to_kv_pool = self.kv_pool
+        # HiSparse keeps main K/V in device pages that differ from the logical
+        # pages the index K (resident at the logical size) is read through.
+        self.hisparse_coordinator = runner.hisparse_coordinator
+        if self.hisparse_coordinator is not None and not getattr(
+            self.hisparse_coordinator, "is_m31_hisparse", False
+        ):
+            raise ValueError("M3.1 NVFP4 attention needs the M3.1 HiSparse coordinator")
         self.req_to_token_pool = runner.req_to_token_pool
         self.req_to_token = runner.req_to_token_pool.req_to_token
         self.max_kv_len = self.req_to_token_pool.row_width
@@ -163,6 +174,8 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
             plan = meta.msa_v1_decode_plan
             total_q = plan.batch_size * plan.query_length
             topk = self._run_msa_v1_decode_indexer(idx_q[:total_q], layer)
+            if self.hisparse_coordinator is not None:
+                self._hisparse_swap_in(topk, layer, forward_batch)
             out = self._run_msa_v1_decode_attention(q[:total_q], topk, layer)
         else:
             # DP attention pads local Q to a common length; kernel metadata
@@ -189,6 +202,28 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
         if total_q < q.shape[0]:
             out = torch.cat((out, out.new_zeros(q.shape[0] - total_q, *out.shape[1:])))
         return None, out.reshape(q.shape[0], -1).contiguous()
+
+    def _hisparse_swap_in(self, topk, layer, forward_batch) -> None:
+        """Swap this layer's selected blocks into device pages and point the
+        attention page table's selected columns at them."""
+        plan = self.forward_metadata.msa_v1_attention_plan
+        if plan.query_length != 1 or topk.shape[0] != 1:
+            raise ValueError(
+                "MiniMax M3.1 HiSparse decodes one query per request and one KV head"
+            )
+        blocks, pages, valid = self.hisparse_coordinator.swap_in_selected_nvfp4_pages(
+            forward_batch.req_pool_indices[: plan.batch_size],
+            forward_batch.seq_lens[: plan.batch_size],
+            topk[0],
+            layer.layer_id,
+        )
+        scatter_selected_pages(
+            plan.hisparse_page_table_flat, blocks, pages, valid, plan.max_pages
+        )
+
+    def _new_hisparse_page_table(self, batch_size, max_pages, device):
+        flat = torch.zeros(batch_size * max_pages + 1, dtype=torch.int32, device=device)
+        return flat, flat[:-1].view(batch_size, max_pages)
 
     def forward_extend(
         self, q, k, v, layer, forward_batch, save_kv_cache=True, **kwargs
@@ -252,6 +287,13 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
                 self._msa_v1_cuda_graph_plans[key] = plan
             attention_plan = self._msa_v1_cuda_graph_attention_plans.get(key)
             if attention_plan is None:
+                hs_flat, hs_table = (
+                    self._new_hisparse_page_table(
+                        batch_size, max_pages, forward_batch.seq_lens.device
+                    )
+                    if self.hisparse_coordinator is not None
+                    else (None, plan.page_table)
+                )
                 attention_plan = MSAV1DecodeAttentionPlan(
                     batch_size=batch_size,
                     query_length=query_length,
@@ -262,9 +304,10 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
                     sm_scale=self.idx_head_dim**-0.5,
                     prefer_qmul4=self._msa_v1_qmul4_available,
                     workspace_buffer=self._msa_v1_attention_workspace,
-                    page_table_buffer=plan.page_table,
+                    page_table_buffer=hs_table,
                     final_seq_lens_buffer=plan.final_seq_lens,
                 )
+                attention_plan.hisparse_page_table_flat = hs_flat
                 self._msa_v1_cuda_graph_attention_plans[key] = attention_plan
         else:
             plan = MSAV1DecodeIndexerPlan(
@@ -277,6 +320,13 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
                 prefer_qmul4=self._msa_v1_qmul4_available,
                 fp8_fallback_scratch=self._msa_v1_index_fp8_scratch,
             )
+            hs_flat, hs_table = (
+                self._new_hisparse_page_table(
+                    batch_size, max_pages, forward_batch.seq_lens.device
+                )
+                if self.hisparse_coordinator is not None
+                else (None, None)
+            )
             attention_plan = MSAV1DecodeAttentionPlan(
                 batch_size=batch_size,
                 query_length=query_length,
@@ -287,7 +337,9 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
                 sm_scale=self.idx_head_dim**-0.5,
                 prefer_qmul4=self._msa_v1_qmul4_available,
                 workspace_buffer=self._msa_v1_attention_workspace,
+                page_table_buffer=hs_table,
             )
+            attention_plan.hisparse_page_table_flat = hs_flat
         if (
             self._msa_v1_attention_workspace is None
             and attention_plan.fp8_attention is not None
@@ -390,6 +442,16 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
             forward_batch.req_pool_indices,
             max_seqlen_k=self._max_seqlen_k,
         )
+        attention_page_table = None
+        if self.hisparse_coordinator is not None:
+            # A prefill's main K/V sit in device slots of the logical-to-device map.
+            attention_page_table = device_page_table(
+                self.kv_pool.main_pool.full_to_hisparse_device_index_mapping,
+                self.req_to_token,
+                forward_batch.req_pool_indices,
+                page_table.shape[1],
+                self.page_size,
+            )
         self.forward_metadata.msa_v1_prefill_plan = MSAV1PrefillPlan(
             cu_seqlens_q=cu_seqlens,
             seq_lens=seq_lens,
@@ -399,6 +461,7 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
             max_seqlen_k=self._max_seqlen_k,
             prefer_qmul4=self._msa_v1_qmul4_available,
             num_index_heads=self._msa_v1_num_index_heads,
+            attention_page_table=attention_page_table,
         )
         return self.forward_metadata.msa_v1_prefill_plan
 

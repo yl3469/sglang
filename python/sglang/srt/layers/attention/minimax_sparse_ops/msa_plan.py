@@ -403,8 +403,9 @@ class MSAV1DecodeIndexerPlan:
             raise ValueError("refresh() needs a use_cuda_graph=True plan")
         if (
             attention_plan.page_table is not self.page_table
-            or attention_plan.final_seq_lens is not self.final_seq_lens
-        ):
+            # HiSparse: attention reads its own table of device pages.
+            and attention_plan.hisparse_page_table_flat is None
+        ) or attention_plan.final_seq_lens is not self.final_seq_lens:
             raise ValueError(
                 "the attention plan must share the indexer's page_table and "
                 "final_seq_lens"
@@ -604,6 +605,9 @@ class MSAV1DecodeAttentionPlan:
             shape=(self.batch_size,),
             device=self.device,
         )
+        # HiSparse: ``page_table``'s storage followed by one sink entry; each layer
+        # writes its selected blocks' device pages there (``hisparse_nvfp4_pages``).
+        self.hisparse_page_table_flat: torch.Tensor | None = None
         self.query_seq_lens = torch.empty(
             self.num_query_rows, dtype=torch.int32, device=self.device
         )
@@ -770,7 +774,10 @@ class MSAV1PrefillPlan:
         max_seqlen_k: int,
         prefer_qmul4: bool = False,
         num_index_heads: int = 1,
+        attention_page_table: torch.Tensor | None = None,
     ) -> None:
+        """``attention_page_table``: the main K/V pages when they differ from the
+        index K pages of ``page_table`` (HiSparse keeps main K/V in device slots)."""
         self.num_index_heads = _check_index_heads(num_index_heads)
         _require_available(
             MSA_V1_PREFILL_INDEXER_AVAILABLE,
@@ -778,7 +785,9 @@ class MSAV1PrefillPlan:
             _PREFILL_INDEXER_IMPORT_ERROR,
         )
         self.cu_seqlens_q = cu_seqlens_q.to(torch.int32).contiguous()
-        self.source_page_table = page_table
+        self.source_page_table = (
+            page_table if attention_page_table is None else attention_page_table
+        )
         self.prefer_qmul4 = bool(prefer_qmul4)
         self.seq_lens = seq_lens.to(torch.int32).contiguous()
         self.cu_seqlens_k = torch.cat(
@@ -792,6 +801,21 @@ class MSAV1PrefillPlan:
         )
         self.physical_pages = physical_pages
         self.page_table = inverse.view_as(page_table).to(torch.int32).contiguous()
+        if attention_page_table is None:
+            self.attention_physical_pages = self.physical_pages
+            self.attention_page_table = self.page_table
+        else:
+            if attention_page_table.shape != page_table.shape:
+                raise ValueError("MSA-v1 prefill page tables must have equal shapes")
+            physical_pages, inverse = torch.unique(
+                attention_page_table.reshape(-1).long(),
+                sorted=True,
+                return_inverse=True,
+            )
+            self.attention_physical_pages = physical_pages
+            self.attention_page_table = (
+                inverse.view_as(attention_page_table).to(torch.int32).contiguous()
+            )
         self.total_q = int(total_q)
         self.total_k = int(self.seq_lens.sum().item())
         self.total_rows = int(
@@ -930,11 +954,11 @@ class MSAV1PrefillPlan:
                     (k_cache, v_cache),
                     kv_cache_sf=(k_scale, v_scale),
                 )
-            packed_k = k_cache.index_select(0, self.physical_pages)
-            packed_v = v_cache.index_select(0, self.physical_pages)
-            selected_k_scale = k_scale.index_select(0, self.physical_pages)
-            selected_v_scale = v_scale.index_select(0, self.physical_pages)
-            selected_pages = self.physical_pages.numel()
+            packed_k = k_cache.index_select(0, self.attention_physical_pages)
+            packed_v = v_cache.index_select(0, self.attention_physical_pages)
+            selected_k_scale = k_scale.index_select(0, self.attention_physical_pages)
+            selected_v_scale = v_scale.index_select(0, self.attention_physical_pages)
+            selected_pages = self.attention_physical_pages.numel()
             paged_k = self._dequantize_prefill_nvfp4(
                 packed_k.reshape(-1, _PAGE_SIZE, 64),
                 selected_k_scale.reshape(-1, _PAGE_SIZE, 8),
@@ -960,13 +984,13 @@ class MSAV1PrefillPlan:
             num_pages = k_cache.shape[0] // _PAGE_SIZE
             paged_k = (
                 k_cache.view(num_pages, _PAGE_SIZE, num_kv_heads, 128)
-                .index_select(0, self.physical_pages)
+                .index_select(0, self.attention_physical_pages)
                 .permute(0, 2, 1, 3)
                 .contiguous()
             )
             paged_v = (
                 v_cache.view(num_pages, _PAGE_SIZE, num_kv_heads, 128)
-                .index_select(0, self.physical_pages)
+                .index_select(0, self.attention_physical_pages)
                 .permute(0, 2, 1, 3)
                 .contiguous()
             )
@@ -979,7 +1003,7 @@ class MSAV1PrefillPlan:
             topk_indices,
             self.cu_seqlens_q,
             self.cu_seqlens_k,
-            self.page_table,
+            self.attention_page_table,
             num_q_heads=num_q_heads,
             num_kv_heads=num_kv_heads,
             total_k=self.total_k,
