@@ -859,15 +859,18 @@ class Envs:
     # Kill-switch for the shared-index (IndexShare) swap-in prefetch
     # (auto-enabled for GLM-5.2-style DSA); set True to A/B synchronous swap-in.
     SGLANG_DISABLE_HISPARSE_PREFETCH = EnvBool(False)
-    # HiSparse paged residency, HiPage (GLM-style DSA, DeepSeek-V4): a request longer
-    # than the hot buffer keeps its KV where the prefill wrote it instead of being
-    # swapped in per step; its hot pages (64 rows) stay in the device pool, its cold
-    # pages are read in place from host memory mapped into the pool's address range
-    # (fast over NVLink-C2C: GB200 / GB300). On DSA, index-key memory not yet in use
-    # is lent to the device pool. On DeepSeek-V4 it covers the offloaded ratio-4
-    # layers (DeepSeek-V4.1 has none, so HiSparse refuses it); it needs the V4 KV
-    # layout (not --dsv4-attn-backend flashmla_mega / trtllm) and a co-located
-    # server (no PD) without speculative decoding.
+    # HiSparse paged residency, HiPage (GLM-style DSA, the DSA layers of Kimi-K3.1,
+    # DeepSeek-V4): a request longer than the hot buffer keeps its KV where the
+    # prefill wrote it instead of being swapped in per step; its hot pages (64 rows)
+    # stay in the device pool, its cold pages are read in place from host memory
+    # mapped into the pool's address range (fast over NVLink-C2C: GB200 / GB300). On
+    # DSA, index-key memory not yet in use is lent to the device pool. Kimi-K3.1 keeps
+    # its DSA layers in the hybrid pool beside the KDA state; under --dcp-size it
+    # needs SGLANG_HISPARSE_PAGED_DCP. DFLASH runs on a PD decode only. On
+    # DeepSeek-V4 it covers the offloaded ratio-4 layers (DeepSeek-V4.1 has none, so
+    # HiSparse refuses it); it needs the V4 KV layout (not --dsv4-attn-backend
+    # flashmla_mega / trtllm) and a co-located server (no PD) without speculative
+    # decoding.
     SGLANG_HISPARSE_PAGED = EnvBool(False)
     # Index-key pages kept mapped above the highest logical page in use.
     SGLANG_HISPARSE_PAGED_INDEX_K_HEADROOM_PAGES = EnvInt(4096)

@@ -515,6 +515,7 @@ class TestPagedDSV4Coordinator(CustomTestCase):
             (dict(algo="DSPARK"), "speculative"),
             (dict(env={"SGLANG_HISPARSE_PAGED_EXCLUSIVE": "1"}), "EXCLUSIVE"),
             (dict(env={"SGLANG_HISPARSE_PAGED_SHORT_RESIDENT": "1"}), "SHORT_RESIDENT"),
+            (dict(env={"SGLANG_HISPARSE_PAGED_DCP": "1"}), "split context"),
             (dict(mode="decode"), "PD"),
             (dict(backend="flashmla_mega"), "flashmla_mega"),
             (dict(backend="trtllm"), "trtllm"),

@@ -379,6 +379,27 @@ class TestSplitRefusals(CustomTestCase):
             with self.assertRaisesRegex(ValueError, "PD"):
                 hc.check_split_paged_supported(resident_only=True, num_draft_tokens=0)
 
+    def test_dflash_runs_on_a_pd_decode_only(self):
+        def check(algo, mode):
+            with (
+                patch(
+                    "sglang.srt.runtime_context.get_spec",
+                    return_value=SimpleNamespace(speculative_algorithm=algo),
+                ),
+                patch(
+                    "sglang.srt.runtime_context.get_disagg",
+                    return_value=SimpleNamespace(disaggregation_mode=mode),
+                ),
+            ):
+                hc.check_paged_dflash_supported()
+
+        check(None, "null")
+        check("EAGLE", "null")
+        check("DFLASH", "decode")
+        for mode in ("null", "prefill"):
+            with self.assertRaisesRegex(ValueError, "PD decode"):
+                check("DFLASH", mode)
+
     def test_stock_hisparse_refuses_a_split_context(self):
         validate_hisparse_dcp(SimpleNamespace(dcp_size=1))
         with envs.SGLANG_HISPARSE_PAGED.override(False):

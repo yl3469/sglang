@@ -601,6 +601,8 @@ class HiPageCoordinator(HiSparseCoordinator):
                 "SGLANG_HISPARSE_PAGED_EXCLUSIVE and "
                 "SGLANG_HISPARSE_PAGED_SHORT_RESIDENT."
             )
+        if self.enable_resident:
+            check_paged_dflash_supported()
         # A context split over several GPUs (Kimi-K3.1 under --dcp-size): this
         # GPU's share; the allocator and the pool were built for it.
         shard = getattr(self.token_to_kv_pool_allocator, "shard", None)
@@ -1955,6 +1957,25 @@ class HiPageCoordinator(HiSparseCoordinator):
         return self._pool_layer_index[layer_id]
 
 
+def check_paged_dflash_supported() -> None:
+    """DFLASH (Kimi-K3.1's only speculative algorithm) on a server that prefills its
+    own requests: a request that leaves HiSparse staging gets an EAGLE-family draft
+    input (FutureMap.make_staged_spec_input) and raises there. A PD decode builds
+    the DFLASH input of an arriving request itself."""
+    from sglang.srt.runtime_context import get_disagg, get_spec
+
+    if str(get_spec().speculative_algorithm or "").upper() != "DFLASH":
+        return
+    if get_disagg().disaggregation_mode == "decode":
+        return
+    raise ValueError(
+        "SGLANG_HISPARSE_PAGED with DFLASH is supported on a PD decode only yet: on a "
+        "server that prefills its own requests, a request leaving HiSparse staging "
+        "gets an EAGLE-family draft input. Serve without speculative decoding, or "
+        "behind a PD prefill."
+    )
+
+
 def check_split_paged_supported(*, resident_only: bool, num_draft_tokens: int) -> None:
     """Refuse what HiPage under a split context (--dcp-size > 1 with
     SGLANG_HISPARSE_PAGED_DCP) does not cover yet, before paging is built."""
@@ -1995,6 +2016,8 @@ def check_dsv4_paged_supported(*, num_draft_tokens: int) -> None:
         what = "PD disaggregation"
     elif not torch.cuda.is_available() or torch.version.hip is not None:
         what = "a platform other than CUDA (it needs CUDA virtual memory management)"
+    elif envs.SGLANG_HISPARSE_PAGED_DCP.get():
+        what = "SGLANG_HISPARSE_PAGED_DCP (a split context)"
     elif get_exec().kernel.dsv4_attn_backend in ("flashmla_mega", "trtllm"):
         what = (
             f"--dsv4-attn-backend {get_exec().kernel.dsv4_attn_backend} (the paged "
