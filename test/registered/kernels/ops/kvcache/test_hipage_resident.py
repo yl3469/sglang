@@ -273,5 +273,61 @@ class TestHiPageResidentBlocks(CustomTestCase):
                     )
 
 
+@unittest.skipUnless(
+    torch.cuda.is_available() or os.environ.get("TRITON_INTERPRET") == "1",
+    "needs CUDA or TRITON_INTERPRET=1",
+)
+class TestHiPageResidentBlockRows(CustomTestCase):
+    """MiniMax-M3.1 reads a selected block as its whole page: a resident request's
+    block resolves to the row of its first token (the page is row // 128), -1 for an
+    entry it does not select and -2 in every row that is not a resident request's."""
+
+    def test_selected_blocks_become_their_first_rows(self):
+        from sglang.kernels.ops.kvcache.hipage_resident import (
+            translate_resident_block_rows,
+        )
+
+        dev = _device()
+        page = 128
+        generator = torch.Generator().manual_seed(3)
+        slots, context = 4, 8 * page
+        r2t = torch.randperm(slots * context, generator=generator)
+        r2t = r2t.to(torch.int32).view(slots, context)
+        mapping = torch.randperm(slots * context, generator=generator) + 10**6
+        resident = torch.tensor([0, 1, 0, 1], dtype=torch.int8)
+        # resident, buffered, resident, CUDA-graph padding (a resident slot)
+        req_pool_indices = torch.tensor([1, 0, 3, 3])
+        seq_lens = torch.tensor([3 * page + 5, 2 * page, 6 * page, 8 * page])
+        top_k = torch.tensor(
+            [
+                [3, 0, -1, 4] + [-1] * 12,
+                [0, 1] + [-1] * 14,
+                [5, 2, 0, 6] + [-1] * 12,
+                list(range(16)),
+            ]
+        )
+        for dtype in (torch.int32, torch.int64):
+            with self.subTest(dtype=dtype):
+                out = translate_resident_block_rows(
+                    top_k_blocks=top_k.to(dtype).to(dev),
+                    req_pool_indices=req_pool_indices.to(dev),
+                    seq_lens=seq_lens.to(dev),
+                    resident=resident.to(dev),
+                    req_to_token=r2t.to(dev),
+                    mapping=mapping.to(dev),
+                    num_real_reqs=torch.tensor([3], dtype=torch.int32).to(dev),
+                    page_size=page,
+                ).cpu()
+                expected = torch.full((4, 16), -2, dtype=torch.int32)
+                for row in (0, 2):
+                    rid = int(req_pool_indices[row])
+                    for lane, block in enumerate(top_k[row].tolist()):
+                        ok = block >= 0 and block * page < int(seq_lens[row])
+                        expected[row, lane] = (
+                            int(mapping[int(r2t[rid, block * page])]) if ok else -1
+                        )
+                torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -372,3 +372,106 @@ def translate_resident_blocks(
         BLOCK=block,
         FILL_PADDING=fill_padding,
     )
+
+
+@triton.jit
+def _translate_resident_block_rows(
+    top_k_blocks,
+    top_k_stride,
+    req_pool_indices,
+    seq_lens,
+    resident,
+    req_to_token,
+    req_to_token_stride,
+    mapping,
+    num_real_reqs,
+    output,
+    output_stride,
+    num_top_k,
+    PAGE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    req = tl.program_id(0)
+    lane = tl.arange(0, BLOCK)
+    in_row = lane < num_top_k
+    rid = tl.load(req_pool_indices + req).to(tl.int64)
+    is_resident = (req < tl.load(num_real_reqs)) & (tl.load(resident + rid) != 0)
+    block = tl.load(top_k_blocks + req * top_k_stride + lane, in_row, other=-1).to(
+        tl.int64
+    )
+    length = tl.load(seq_lens + req).to(tl.int64)
+    selected = is_resident & in_row & (block >= 0) & (block * PAGE < length)
+    logical = tl.load(
+        req_to_token + rid * req_to_token_stride + block * PAGE, selected, other=0
+    ).to(tl.int64)
+    slot = tl.load(mapping + logical, selected, other=-1)
+    row = tl.where(selected, slot, tl.where(is_resident, -1, -2))
+    tl.store(output + req * output_stride + lane, row.to(tl.int32), in_row)
+
+
+def translate_resident_block_rows(
+    *,
+    top_k_blocks: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    seq_lens: torch.Tensor,
+    resident: torch.Tensor,
+    req_to_token: torch.Tensor,
+    mapping: torch.Tensor,
+    num_real_reqs: torch.Tensor,
+    page_size: int,
+) -> torch.Tensor:
+    """The first row of every block resident requests select, for a pool whose
+    attention reads selected blocks as whole pages (MiniMax-M3.1's packed NVFP4
+    pages): a block is one page, so its first row names the page (row // page_size,
+    a device page or a host page read in place).
+
+    Tensor layout:
+      top_k_blocks: int32/int64 [num_reqs, num_top_k], rows contiguous. Selected block
+        ids; negative entries are padding.
+      req_pool_indices: int64 [num_reqs], contiguous.
+      seq_lens: int32/int64 [num_reqs], contiguous. A block starting at or past its
+        request's length is not selected.
+      resident: int8 [num_request_slots], contiguous. Nonzero marks a resident request.
+      req_to_token: int32 [num_request_slots, max_context_len], rows contiguous.
+      mapping: int64 [num_logical_slots], contiguous. mapping[logical_slot] = the row
+        that holds the slot (device or host row).
+      num_real_reqs: int32 [1]. Batch rows at or past it are CUDA-graph padding.
+
+    Returns int32 [num_reqs, num_top_k]: mapping[req_to_token[request, block * page_size]]
+    for the selected blocks of resident requests, -1 for their other entries, and -2 in
+    every row that is not a resident request's (buffered or padding), so a caller can
+    tell the rows apart after redirecting the table (negative entries pass unchanged).
+    """
+    num_reqs = req_pool_indices.shape[0]
+    num_top_k = top_k_blocks.shape[1] if top_k_blocks.ndim == 2 else 0
+    output = torch.empty(
+        (num_reqs, num_top_k), dtype=torch.int32, device=top_k_blocks.device
+    )
+    if num_reqs == 0 or num_top_k == 0:
+        return output
+    assert top_k_blocks.ndim == 2 and top_k_blocks.shape[0] == num_reqs
+    assert top_k_blocks.dtype in (torch.int32, torch.int64)
+    assert top_k_blocks.stride(1) == 1
+    assert req_pool_indices.dtype == torch.int64 and req_pool_indices.is_contiguous()
+    assert seq_lens.numel() == num_reqs and seq_lens.is_contiguous()
+    assert resident.dtype == torch.int8 and resident.is_contiguous()
+    assert req_to_token.dtype == torch.int32 and req_to_token.stride(1) == 1
+    assert mapping.dtype == torch.int64 and mapping.is_contiguous()
+    assert num_real_reqs.dtype == torch.int32
+    _translate_resident_block_rows[(num_reqs,)](
+        top_k_blocks,
+        top_k_blocks.stride(0),
+        req_pool_indices,
+        seq_lens,
+        resident,
+        req_to_token,
+        req_to_token.stride(0),
+        mapping,
+        num_real_reqs,
+        output,
+        output.stride(0),
+        num_top_k,
+        PAGE=page_size,
+        BLOCK=triton.next_power_of_2(num_top_k),
+    )
+    return output
