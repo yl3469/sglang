@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import functools
 import logging
 import math
 from contextlib import nullcontext
@@ -430,11 +431,8 @@ class MiniMaxM3Nvfp4MainKVPool(KVCache):
         self.total_slots = self.num_pages * page_size
         # FP8 scales are stored as bytes because advanced-index assignment is
         # not implemented for every float8 dtype in PyTorch.
-        self.slab, self.rows, self.row_bytes, views = _allocate_page_rows(
-            self,
-            main_page_components(head_num, head_dim, page_size),
-            self.num_pages,
-            device,
+        self.slab, self.rows, self.row_bytes, views = self._allocate_page_rows(
+            main_page_components(head_num, head_dim, page_size), device
         )
         self.k_buffer = views["k_buffer"]
         self.v_buffer = views["v_buffer"]
@@ -445,6 +443,11 @@ class MiniMaxM3Nvfp4MainKVPool(KVCache):
         self.global_scale = torch.ones(1, dtype=torch.float32, device=device)
         self.quant_method = UnquantizedKVCacheMethod()
         self._finalize_allocation_log(size)
+
+    def _allocate_page_rows(self, components, device: str):
+        """(slab, rows, row_bytes, component views) of num_pages page rows per
+        layer (a subclass may place them in a mapped address range)."""
+        return _allocate_page_rows(self, components, self.num_pages, device)
 
     def _layer_index(self, layer_id: int) -> int:
         return layer_id - self.start_layer
@@ -634,14 +637,6 @@ class MiniMaxM3Nvfp4KVPool(MiniMaxSparseKVPool):
     """MSA-v1 main K/V and single-head index K, all packed as NVFP4."""
 
     def __init__(self, **kwargs):
-        if kwargs.get("enable_hisparse") and envs.SGLANG_HISPARSE_PAGED.get():
-            # Refuse before the main pool maps and pins its host range: MSA-v1
-            # attention reads packed NVFP4 pages, not HiPage's slot tables.
-            raise ValueError(
-                "SGLANG_HISPARSE_PAGED does not support NVFP4 KV (MiniMax-M3.1) "
-                "yet; on MiniMax-M3 it needs the CUDA BF16 / FP8 sparse attention "
-                "backend."
-            )
         if kwargs["dense_layer_ids"]:
             raise ValueError("M3.1 NVFP4 requires sparse attention in every layer")
         if set(kwargs["disable_value_sparse_layer_ids"]) != set(
@@ -655,6 +650,17 @@ class MiniMaxM3Nvfp4KVPool(MiniMaxSparseKVPool):
             )
 
             hisparse_main_pool_cls = HiSparseMiniMaxM3Nvfp4MainKVPool
+            if envs.SGLANG_HISPARSE_PAGED.get():
+                from sglang.srt.mem_cache.hipage_memory_pool import (
+                    HiPageNvfp4MainKVPool,
+                )
+
+                # HiPage: the host page rows sit in the main pool's address
+                # range, sized by the pool for this ratio.
+                hisparse_main_pool_cls = functools.partial(
+                    HiPageNvfp4MainKVPool,
+                    host_to_device_ratio=kwargs.get("host_to_device_ratio", 2),
+                )
         super().__init__(
             **kwargs,
             main_pool_cls=MiniMaxM3Nvfp4MainKVPool,

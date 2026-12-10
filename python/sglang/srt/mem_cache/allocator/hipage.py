@@ -676,6 +676,20 @@ class HiPageM3TokenToKVPoolAllocator(HiPageTokenToKVPoolAllocator):
             buf[dst] = buf[src]
 
 
+class HiPageM31TokenToKVPoolAllocator(HiPageM3TokenToKVPoolAllocator):
+    """The HiSparse allocator over MiniMax-M3.1's HiPageNvfp4MainKVPool (packed
+    NVFP4 page rows, mapped once: no band)."""
+
+    def hs_copy_rows(self, src: torch.Tensor, dst: torch.Tensor) -> None:
+        """copy whole device pages (src, dst: their rows, page by page) in every
+        layer: a token's bytes are scattered over its page row."""
+        P = self.page_size
+        pool = self._kvcache.main_pool
+        src_pages, dst_pages = src[::P] // P, dst[::P] // P
+        for rows in pool.rows:
+            rows[dst_pages] = rows[src_pages]
+
+
 class HiPageDSV4TokenToKVPoolAllocator(
     HiPageAllocatorMixin, DeepSeekV4HiSparseTokenToKVPoolAllocator
 ):

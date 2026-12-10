@@ -139,8 +139,8 @@ class MiniMaxSparseBaseBackend(AttentionBackend):
         if not self._supports_hisparse_paged:
             raise ValueError(
                 "SGLANG_HISPARSE_PAGED on MiniMax-M3 needs the CUDA BF16 / FP8 sparse "
-                f"attention backend, not {type(self).__name__} (NVFP4 KV, "
-                "MiniMax-M3.1, ROCm and NPU are not supported)."
+                f"attention backend, not {type(self).__name__} (ROCm and NPU are not "
+                "supported)."
             )
         if self.page_size != self.block_size_k:
             # A selected block is then one page: paging's page scores and moves

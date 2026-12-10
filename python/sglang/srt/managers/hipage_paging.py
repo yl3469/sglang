@@ -311,6 +311,11 @@ class HiPagePagingManager:
         if rc and (
             coordinator.enable_prefetch or not self._geo.rowcache_needs_prefetch
         ):
+            if self._geo.row_copy == "none":
+                raise RuntimeError(
+                    "HiSparse paged: the pool's rows have no row copy; "
+                    "SGLANG_HISPARSE_PAGED_ROWCACHE_ROWS must be 0"
+                )
             if rc & (rc - 1) or rc < 1024:
                 raise RuntimeError(
                     "HiSparse paged: SGLANG_HISPARSE_PAGED_ROWCACHE_ROWS must be a power of two >= 1024"

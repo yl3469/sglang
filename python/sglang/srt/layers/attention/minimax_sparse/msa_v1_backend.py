@@ -26,6 +26,7 @@ from sglang.srt.mem_cache.hisparse_nvfp4_pages import (
 )
 from sglang.srt.mem_cache.minimax_m3_nvfp4_pool import MiniMaxM3Nvfp4KVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel, get_spec
 
 logger = logging.getLogger(__name__)
@@ -41,10 +42,6 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
         self.kv_pool = runner.token_to_kv_pool
         if not isinstance(self.kv_pool, MiniMaxM3Nvfp4KVPool):
             raise ValueError("M3.1 NVFP4 attention requires a packed NVFP4 KV pool")
-        coordinator = getattr(runner, "hisparse_coordinator", None)
-        if coordinator is not None and coordinator.enable_resident:
-            # This __init__ does not run the base's, so refuse HiPage here.
-            self._check_hisparse_paged()
         self.token_to_kv_pool = self.kv_pool
         # HiSparse keeps main K/V in device pages that differ from the logical
         # pages the index K (resident at the logical size) is read through.
@@ -220,6 +217,14 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
         scatter_selected_pages(
             plan.hisparse_page_table_flat, blocks, pages, valid, plan.max_pages
         )
+
+    def get_decode_graph_variants(
+        self, capture_forward_mode: ForwardMode, captured_req_width: int
+    ):
+        """One decode graph per batch size, HiPage included: a resident request's
+        selected blocks become its pages in the same swap-in step as a buffered
+        request's (no all-resident variant)."""
+        return None
 
     def _new_hisparse_page_table(self, batch_size, max_pages, device):
         flat = torch.zeros(batch_size * max_pages + 1, dtype=torch.int32, device=device)

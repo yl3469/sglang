@@ -18,6 +18,7 @@ import torch
 from sglang.kernels.ops.kvcache.hipage_resident import (
     mask_resident_seq_lens,
     resident_page_table,
+    translate_resident_block_rows,
     translate_resident_blocks,
     translate_resident_rows,
 )
@@ -34,6 +35,7 @@ from sglang.srt.mem_cache.allocator.hipage import (
     HiPageAllocatorMixin,
     HiPageDSV4TokenToKVPoolAllocator,
     HiPageM3TokenToKVPoolAllocator,
+    HiPageM31TokenToKVPoolAllocator,
 )
 from sglang.srt.mem_cache.allocator.hisparse import (
     DeepSeekV4HiSparseTokenToKVPoolAllocator,
@@ -43,11 +45,15 @@ from sglang.srt.mem_cache.hipage_memory_pool import (
     HiPageC4DevicePool,
     HiPageDSATokenToKVPool,
     HiPageMHAMainPool,
+    HiPageNvfp4MainKVPool,
 )
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.memory_pool_host import DeepSeekV4PagedHostPool
 from sglang.srt.mem_cache.pool_host.common import make_kernel_ptr_table
 from sglang.srt.mem_cache.pool_host.mha import HiSparseMHATokenToKVPoolHost
+from sglang.srt.mem_cache.pool_host.minimax_m3_nvfp4 import (
+    HiSparseMiniMaxM3Nvfp4MainKVPoolHost,
+)
 from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
 from sglang.srt.mem_cache.stream_handoff import handed_over, staged
 from sglang.srt.model_executor.runner_utils.capture_mode import (
@@ -153,6 +159,59 @@ class _HiPageMHAHost(HiSparseMHATokenToKVPoolHost):
             "HiSparse unified VA: MiniMax-M3 host pool of %d tokens (K and V) mapped "
             "in the main pool's range",
             self.size,
+        )
+
+    def destroy(self):
+        return
+
+
+class _HiPageNvfp4Host(HiSparseMiniMaxM3Nvfp4MainKVPoolHost):
+    """MiniMax-M3.1's page-row host pool over the host pages of the main pool's
+    address range (no allocation, no registration: the range is pinned and mapped
+    for the GPU, so the page-row copy kernel uses its addresses directly). Host
+    slot s is row host_row0 + s of the range; host page s / 128 is page row
+    (host_row0 + s) / 128 of the layer's region."""
+
+    def __init__(self, *args, hs_device_pool=None, **kwargs):
+        self._hs_device_pool = hs_device_pool
+        super().__init__(*args, **kwargs)
+
+    def _configure_device_rows(self, buffer_info) -> None:
+        # The device page rows are one region per layer of the range, not one
+        # contiguous slab: what validate() checks of a slab does not hold.
+        self.target_layer_num = self.layer_num = len(buffer_info.rows)
+        self.row_bytes = buffer_info.row_bytes
+        self.device_rows = buffer_info.rows
+        self.device_slab = buffer_info.slab
+        self.device_num_pages = buffer_info.num_pages
+        self.device_slots = buffer_info.num_pages * buffer_info.page_size
+        self._transfer_device = self.device_rows[0].device
+
+    def _allocate_host_buffer(self) -> None:
+        assert self.layout == "layer_first", self.layout
+        self.kv_buffer = self._hs_device_pool.hs_host_region()
+        assert tuple(self.kv_buffer.shape) == (
+            self.layer_num,
+            self.page_num,
+            self.row_bytes,
+        ), "HiSparse unified VA: host pages do not match the host pool"
+        self.fd = None
+        logger.info(
+            "HiSparse unified VA: MiniMax-M3.1 host pool of %d pages mapped in the "
+            "main pool's range",
+            self.page_num,
+        )
+
+    def backup_tokens_from_device_all_layer(self, host_indices, device_indices):
+        """A seal's head: rows of one page past the staged prefix. A token is four
+        runs scattered over its page row, so the whole page row is copied again
+        (its earlier rows are already on host and unchanged)."""
+        P = self.page_size
+        if host_indices.numel() == 0:
+            return
+        self.backup_pages_all_layer(
+            torch.div(host_indices[:1], P, rounding_mode="floor"),
+            torch.div(device_indices[:1], P, rounding_mode="floor"),
         )
 
     def destroy(self):
@@ -2111,17 +2170,119 @@ class HiPageM3Coordinator(HiPageCoordinator):
         return self.paging.read_through_row_cache(locs, pool_layer)
 
 
+def check_minimax31_paged_supported(*, num_draft_tokens: int) -> None:
+    """Refuse what HiPage on MiniMax-M3.1 does not cover yet, before any pool or
+    stream is touched."""
+    from sglang.srt.runtime_context import get_disagg, get_spec
+
+    what = None
+    if num_draft_tokens > 0 or get_spec().speculative_algorithm:
+        what = "speculative decoding (DSpark, DFlash)"
+    elif envs.SGLANG_HISPARSE_PAGED_EXCLUSIVE.get():
+        what = "SGLANG_HISPARSE_PAGED_EXCLUSIVE"
+    elif envs.SGLANG_HISPARSE_PAGED_SHORT_RESIDENT.get():
+        what = "SGLANG_HISPARSE_PAGED_SHORT_RESIDENT"
+    elif envs.SGLANG_HISPARSE_PAGED_ROWCACHE_ROWS.get() > 0:
+        what = (
+            "SGLANG_HISPARSE_PAGED_ROWCACHE_ROWS (a packed NVFP4 token is four runs "
+            "scattered over its page row; there is no row copy)"
+        )
+    elif get_disagg().disaggregation_mode not in (None, "null"):
+        what = "PD disaggregation"
+    elif not torch.cuda.is_available() or torch.version.hip is not None:
+        what = "a platform other than CUDA (it needs CUDA virtual memory management)"
+    if what is not None:
+        raise ValueError(
+            f"SGLANG_HISPARSE_PAGED on MiniMax-M3.1 is not supported with {what} yet."
+        )
+
+
+class HiPageM31Coordinator(HiPageCoordinator):
+    """HiPage on MiniMax-M3.1's packed NVFP4 pages. A token is a row, as on DSA;
+    a page row holds 128 tokens' K, V and their scales, and MSA-v1 attention reads
+    its 16 selected blocks per request as whole pages through a page table. A
+    resident request's selected block is its page wherever it lies (a device page,
+    or a host page read in place); a buffered one keeps the stock page-granular
+    hot buffer. Plain decode graph only: MSA-v1 captures one decode graph."""
+
+    def __init__(self, *args, num_draft_tokens: int = 0, **kwargs):
+        if envs.SGLANG_HISPARSE_PAGED.get():
+            check_minimax31_paged_supported(num_draft_tokens=num_draft_tokens)
+        super().__init__(*args, num_draft_tokens=num_draft_tokens, **kwargs)
+
+    def _nvfp4_host_pool(
+        self, host_cls: type, host_to_device_ratio: int
+    ) -> Tuple[type, dict]:
+        # HiPage: the host pool is the host pages of the main pool's range.
+        self._hs_unified = (
+            isinstance(self.mem_pool_device, HiPageNvfp4MainKVPool)
+            and self.mem_pool_device._hs_va is not None
+        )
+        if not self._hs_unified:
+            return super()._nvfp4_host_pool(host_cls, host_to_device_ratio)
+        # The pool sized its host pages for its own ratio.
+        return _HiPageNvfp4Host, dict(
+            host_to_device_ratio=self.mem_pool_device._hs_ratio,
+            hs_device_pool=self.mem_pool_device,
+        )
+
+    def swap_in_selected_nvfp4_pages(
+        self,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        top_k_blocks: torch.Tensor,
+        layer_id: int,
+    ):
+        """The stock page swap-in for buffered requests (resident ones get length
+        zero: it selects nothing and keeps no state for them); then the resident
+        requests' selected blocks become their pages through the allocator's map
+        and the layer's redirects. Returns ``(blocks, device pages, valid)``."""
+        if not self.enable_resident:
+            return super().swap_in_selected_nvfp4_pages(
+                req_pool_indices, seq_lens, top_k_blocks, layer_id
+            )
+        swap_lens = mask_resident_seq_lens(
+            seq_lens=seq_lens,
+            req_pool_indices=req_pool_indices,
+            resident=self.req_resident,
+        )
+        blocks, pages, valid = super().swap_in_selected_nvfp4_pages(
+            req_pool_indices, swap_lens, top_k_blocks, layer_id
+        )
+        rows = translate_resident_block_rows(
+            top_k_blocks=top_k_blocks,
+            req_pool_indices=req_pool_indices,
+            seq_lens=seq_lens,
+            resident=self.req_resident,
+            req_to_token=self.req_to_token_pool.req_to_token,
+            mapping=self.token_to_kv_pool_allocator.full_to_hisparse_device_index_mapping,
+            num_real_reqs=self.num_real_reqs,
+            page_size=self.page_size,
+        )
+        # The main pool's layer index is the paging group (one indexer per layer).
+        rows = self.paging.redirect(rows, layer_id - self.mem_pool_device.start_layer)
+        selected = rows >= 0
+        pages = torch.where(
+            selected, torch.div(rows, self.page_size, rounding_mode="floor"), pages
+        ).to(pages.dtype)
+        # -2: not a resident request's row, which keeps the swap-in's answer.
+        valid = torch.where(rows == -2, valid, selected)
+        return blocks, pages, valid
+
+
 def hisparse_coordinator_cls(
     token_to_kv_pool_allocator=None,
 ) -> type[HiSparseCoordinator]:
     """The coordinator a server builds for `--enable-hisparse` over
     `token_to_kv_pool_allocator`: HiPage's when its switch is on, the DeepSeek-V4
-    one over a HiPage DeepSeek-V4 allocator, the MiniMax-M3 one over a HiPage
-    MiniMax-M3 allocator."""
+    one over a HiPage DeepSeek-V4 allocator, the MiniMax-M3 and MiniMax-M3.1 ones
+    over their HiPage allocators."""
     if not envs.SGLANG_HISPARSE_PAGED.get():
         return HiSparseCoordinator
     if isinstance(token_to_kv_pool_allocator, HiPageDSV4TokenToKVPoolAllocator):
         return HiPageDSV4Coordinator
+    if isinstance(token_to_kv_pool_allocator, HiPageM31TokenToKVPoolAllocator):
+        return HiPageM31Coordinator
     if isinstance(token_to_kv_pool_allocator, HiPageM3TokenToKVPoolAllocator):
         return HiPageM3Coordinator
     return HiPageCoordinator

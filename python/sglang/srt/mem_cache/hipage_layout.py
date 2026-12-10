@@ -27,7 +27,9 @@ import torch
 # rows are DeepSeek-V4 ratio-4 slots, DSV4_VALUE_BYTES at slot * DSV4_VALUE_BYTES and
 # DSV4_SCALE_BYTES at page_rows * DSV4_VALUE_BYTES + slot * DSV4_SCALE_BYTES inside
 # a page of page_bytes.
-ROW_COPY_KINDS = ("linear", "dsv4_split")
+# "none": a row's bytes are scattered over its page in a layout no row copy covers
+# (MiniMax-M3.1's packed NVFP4 page rows): pages move whole, the row cache is refused.
+ROW_COPY_KINDS = ("linear", "dsv4_split", "none")
 # A DeepSeek-V4 ratio-4 slot: its value bytes (448 nope fp8 + 64 rope bf16) at
 # slot * 576 of its page, its scale bytes (7 ue8m0 + 1 pad) after all the values.
 DSV4_VALUE_BYTES = 576

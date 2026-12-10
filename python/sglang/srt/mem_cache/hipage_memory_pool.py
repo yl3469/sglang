@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from typing import List, Optional, Tuple, Union
 
 import torch
@@ -20,6 +21,7 @@ from sglang.srt.mem_cache.hipage_layout import (
 from sglang.srt.mem_cache.hisparse_memory_pool import (
     HiSparseDSATokenToKVPool,
     HiSparseMHAMainPool,
+    HiSparseMiniMaxM3Nvfp4MainKVPool,
 )
 from sglang.srt.mem_cache.index_key_cache import IndexKeyCache
 from sglang.srt.mem_cache.memory_pool import (
@@ -849,3 +851,184 @@ class HiPageMHAMainPool(HiSparseMHAMainPool):
             output=torch.empty((1, self.page_size), dtype=torch.int32, device=dev),
             sparse_block_size=self.page_size,
         )
+
+
+class HiPageNvfp4MainKVPool(HiSparseMiniMaxM3Nvfp4MainKVPool):
+    """MiniMax-M3.1's packed NVFP4 main pool with every layer's device page rows
+    and the host pool's page rows in one mapped address range, so a map entry at
+    or above host_row0 names a host row whose page attention reads in place.
+
+    A page row holds a 128-token page's K, K scale, V and V scale; with one KV
+    head per rank it is 128 x 144 B, so with rows of 144 B the host rows start on
+    a page boundary and the attention views [pages, ...] (k_buffer, v_buffer and
+    their scales) reach host page (h0 + s) / 128 at host slot s. A token's bytes
+    are four runs scattered over its page row: pages move whole, and there is no
+    row copy (the row cache is refused). No band: the index K pool stays
+    allocated whole, and the device page rows are mapped once."""
+
+    # (class defaults for pools built without __init__: no mapped range)
+    _hs_el = None
+    _hs_va = None
+
+    def __init__(self, *args, host_to_device_ratio: float, **kwargs):
+        # The parent constructor creates the page rows: they are views of the
+        # range, which these describe.
+        self._hs_va = None
+        self._hs_el = None
+        self._hs_ratio = host_to_device_ratio
+        super().__init__(*args, **kwargs)
+
+    def _check_paged_supported(self, row_bytes: int) -> None:
+        """Refuse, before any mapping, what the range cannot hold or serve."""
+        what = None
+        if self.head_num != 1:
+            what = (
+                f"{self.head_num} KV heads per rank (a page row must be one head's "
+                "128 rows; use an attention TP size of 4)"
+            )
+        elif row_bytes % self.page_size:
+            what = f"a page row of {row_bytes} B (not a whole number of rows)"
+        elif self.memory_saver_adapter.enabled:
+            what = "the memory saver"
+        elif self.enable_custom_mem_pool:
+            what = "a custom memory pool (PD NVLink transfers)"
+        elif is_hip() or is_npu() or is_xpu():
+            what = (
+                "a platform other than CUDA (it needs CUDA virtual memory management "
+                "and host memory the GPU reads in place)"
+            )
+        if what is not None:
+            raise ValueError(
+                f"SGLANG_HISPARSE_PAGED on MiniMax-M3.1 is not supported with {what}."
+            )
+
+    def _hs_host_rows(self) -> int:
+        """The host pool's tokens: HostKVCache.size for device_capacity_tokens =
+        self.size (pool_host/base.py), its padding page included."""
+        P = self.page_size
+        return (int(self.size * self._hs_ratio) // P + 1) * P
+
+    def _allocate_page_rows(self, components, device: str):
+        from sglang.srt.mem_cache.hipage_elastic import ElasticFamily
+        from sglang.srt.mem_cache.minimax_m3_nvfp4_pool import page_row_layout
+        from sglang.srt.mem_cache.pool_host.base import host_memory_preflight
+
+        offsets, row_bytes = page_row_layout(components)
+        self._check_paged_supported(row_bytes)
+        L, P, num_pages = self.layer_num, self.page_size, self.num_pages
+        item = row_bytes // P  # a row's stride in address arithmetic
+        host_rows = self._hs_host_rows()
+        allocation_bytes, available_bytes = host_memory_preflight(
+            [host_rows * item] * L, device=device
+        )
+        if allocation_bytes > available_bytes:
+            raise ValueError(
+                "Not enough host memory for the HiPage MiniMax-M3.1 host pages: "
+                f"{allocation_bytes / 1e9:.2f} GB requested, "
+                f"{available_bytes / 1e9:.2f} GB free."
+            )
+        fam = ElasticFamily(
+            device,
+            L,
+            num_pages * row_bytes,
+            num_pages * row_bytes,  # mapped once: no band
+            "kv",
+            host_rows=host_rows,
+            item=item,
+            page=P,
+        )
+        self._hs_va = fam
+        # The device page rows: [layers, pages, row bytes], one region per layer.
+        slab = fam.layers_view(num_pages * row_bytes).view(L, num_pages, row_bytes)
+        slab.zero_()  # the static pool's torch.zeros
+        rows = list(slab.unbind(0))
+        # What attention reads: every layer's device pages, the gap, its host pages.
+        unified_pages = (fam.host_row0(0) + host_rows) // P
+        unified = [
+            fam.unified_view(layer).view(unified_pages, row_bytes) for layer in range(L)
+        ]
+        views = {
+            name: [
+                u[:, offset : offset + math.prod(shape)].view(unified_pages, *shape)
+                for u in unified
+            ]
+            for (name, shape), offset in zip(components, offsets)
+        }
+        # The range's limits, as the paging allocator reads them: no band lent from
+        # index keys, rows mapped once.
+        self._hs_el = dict(
+            size=self.size,
+            row=item,
+            E=0,
+            band_max=0,
+            k_min=self.size,
+            k_max=self.size,
+            kv=fam,
+            ik=None,
+            pinned=True,
+            dev_max_page=self.size // P,
+        )
+        logger.info(
+            "HiPage MiniMax-M3.1: %d layers x (%d device pages + %d host pages of %d B); "
+            "host row 0 at index %d",
+            L,
+            num_pages,
+            host_rows // P,
+            row_bytes,
+            fam.host_row0(0),
+        )
+        return slab, rows, row_bytes, views
+
+    def hs_host_region(self) -> torch.Tensor:
+        """The host pool's page rows (layer_first [layers, host pages, row bytes];
+        not contiguous across layers)."""
+        fam = self._hs_va
+        return fam.host_region().view(
+            self.layer_num, fam.host_rows // self.page_size, self.row_bytes
+        )
+
+    def hs_paged_geometry(self) -> HiPageRowGeometry:
+        """Paging's view: one token per row, a page of 128 rows is one page row
+        (row_stride = row bytes / 128); no row copy."""
+        return HiPageRowGeometry(
+            page_rows=self.page_size,
+            row_stride=self.row_bytes // self.page_size,
+            compress_ratio=1,
+            row_copy="none",
+            rowcache_needs_prefetch=False,
+        )
+
+    def hs_layer_ptrs(self) -> list:
+        """Per pool layer, the base address of its page rows."""
+        return [[int(row.data_ptr())] for row in self.rows]
+
+    def hs_paged_warmup(self) -> None:
+        """Load the resident-row kernels paging launches on this pool while device
+        memory has room (a Triton kernel first loaded with the pool full fails to
+        load): the length mask and the block translation."""
+        from sglang.kernels.ops.kvcache.hipage_resident import (
+            mask_resident_seq_lens,
+            translate_resident_block_rows,
+        )
+
+        dev = self.device
+        one = torch.zeros(1, dtype=torch.int64, device=dev)
+        resident = torch.zeros(1, dtype=torch.int8, device=dev)
+        for lens_dtype in (torch.int32, torch.int64):  # either may reach decode
+            lens = mask_resident_seq_lens(
+                seq_lens=torch.zeros(1, dtype=lens_dtype, device=dev),
+                req_pool_indices=one,
+                resident=resident,
+            )
+            translate_resident_block_rows(
+                top_k_blocks=torch.full((1, 16), -1, dtype=torch.int32, device=dev),
+                req_pool_indices=one,
+                seq_lens=lens,
+                resident=resident,
+                req_to_token=torch.zeros(
+                    (1, self.page_size), dtype=torch.int32, device=dev
+                ),
+                mapping=torch.zeros(self.page_size, dtype=torch.int64, device=dev),
+                num_real_reqs=torch.zeros(1, dtype=torch.int32, device=dev),
+                page_size=self.page_size,
+            )

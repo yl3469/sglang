@@ -224,6 +224,15 @@ class ElasticFamily:
         """The layer's index space as uint8: device rows, band, a gap, then its host rows."""
         return self.view(layer, (self.h0 + self.host_rows) * self.item)
 
+    def layers_view(self, nbytes: int) -> torch.Tensor:
+        """Every layer's first nbytes as uint8 [layers, nbytes] (layer stride: the
+        region's, so not contiguous across layers when host rows follow)."""
+        assert nbytes <= self.stride
+        whole = tensor_from_pointer(
+            self.base, self.stride * self.layers, device_id=self.dev
+        ).view(self.layers, self.stride)
+        return whole[:, :nbytes]
+
     def host_region(self) -> torch.Tensor:
         """All layers' host rows as uint8 [layers, host_rows * item], one slab per layer."""
         whole = tensor_from_pointer(

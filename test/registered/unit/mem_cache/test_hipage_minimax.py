@@ -758,9 +758,6 @@ class TestPagedMiniMaxRefusals(CustomTestCase):
         from sglang.srt.layers.attention.minimax_sparse.bf16_backend import (
             MiniMaxBF16SparseAttnBackend,
         )
-        from sglang.srt.layers.attention.minimax_sparse.msa_v1_backend import (
-            MiniMaxMSAV1AttnBackend,
-        )
         from sglang.srt.layers.attention.minimax_sparse.rocm_backend import (
             MiniMaxROCmSparseAttnBackend,
         )
@@ -768,8 +765,7 @@ class TestPagedMiniMaxRefusals(CustomTestCase):
         for cls, page, error in (
             (MiniMaxBF16SparseAttnBackend, 128, None),
             (MiniMaxBF16SparseAttnBackend, 64, "page size"),
-            (MiniMaxMSAV1AttnBackend, 128, "NVFP4"),
-            (MiniMaxROCmSparseAttnBackend, 128, "NVFP4"),
+            (MiniMaxROCmSparseAttnBackend, 128, "ROCm"),
         ):
             with self.subTest(cls=cls.__name__, page=page):
                 backend = object.__new__(cls)
@@ -780,7 +776,8 @@ class TestPagedMiniMaxRefusals(CustomTestCase):
                     with self.assertRaisesRegex(ValueError, error):
                         backend._check_hisparse_paged()
 
-    def test_msa_v1_init_refuses_paged_residency(self):
+    def test_msa_v1_needs_the_minimax_m31_coordinator(self):
+        # MSA-v1 reads packed NVFP4 pages; MiniMax-M3's coordinator fills slot tables.
         from sglang.srt.layers.attention.minimax_sparse.msa_v1_backend import (
             MiniMaxMSAV1AttnBackend,
         )
@@ -788,28 +785,10 @@ class TestPagedMiniMaxRefusals(CustomTestCase):
 
         runner = SimpleNamespace(
             token_to_kv_pool=object.__new__(MiniMaxM3Nvfp4KVPool),
-            hisparse_coordinator=SimpleNamespace(enable_resident=True),
+            hisparse_coordinator=object.__new__(HiPageM3Coordinator),
         )
-        with self.assertRaisesRegex(ValueError, "NVFP4"):
+        with self.assertRaisesRegex(ValueError, "M3.1 HiSparse coordinator"):
             MiniMaxMSAV1AttnBackend(runner)
-
-    def test_nvfp4_pool_refuses_paged_residency_before_mapping(self):
-        from sglang.srt.mem_cache.minimax_m3_nvfp4_pool import MiniMaxM3Nvfp4KVPool
-
-        kwargs = dict(
-            dense_layer_ids=[],
-            sparse_layer_ids=[0, 1],
-            disable_value_sparse_layer_ids=[0, 1],
-            enable_hisparse=True,
-        )
-        with (
-            mock.patch.dict(os.environ, {"SGLANG_HISPARSE_PAGED": "1"}),
-            mock.patch.object(
-                MiniMaxSparseKVPool, "__init__", side_effect=AssertionError("mapped")
-            ),
-            self.assertRaisesRegex(ValueError, "NVFP4 KV"),
-        ):
-            MiniMaxM3Nvfp4KVPool(**kwargs)
 
 
 if __name__ == "__main__":

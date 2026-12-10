@@ -642,15 +642,18 @@ class HiSparseCoordinator:
                     head_num=self.mem_pool_device.head_num,
                     num_draft_tokens=num_draft_tokens,
                 )
-                self.mem_pool_host = HiSparseMiniMaxM3Nvfp4MainKVPoolHost(
+                host_cls, host_kwargs = self._nvfp4_host_pool(
+                    HiSparseMiniMaxM3Nvfp4MainKVPoolHost, host_to_device_ratio
+                )
+                self.mem_pool_host = host_cls(
                     self.mem_pool_device.get_device_pool_infos()[0].buffer_info,
-                    host_to_device_ratio,
-                    self.mem_pool_device.page_size,
+                    page_size=self.mem_pool_device.page_size,
                     device_capacity_tokens=self.mem_pool_device.size
                     if self.mem_pool_device.host_capacity_tokens is None
                     else self.mem_pool_device.host_capacity_tokens,
                     start_layer=self.mem_pool_device.start_layer,
                     end_layer=self.mem_pool_device.end_layer,
+                    **host_kwargs,
                 )
                 self.item_size_bytes = self.mem_pool_device.row_bytes
             elif self.is_m3_hisparse:
@@ -828,6 +831,13 @@ class HiSparseCoordinator:
         return HiSparseMHATokenToKVPoolHost, dict(
             host_to_device_ratio=host_to_device_ratio
         )
+
+    def _nvfp4_host_pool(
+        self, host_cls: type, host_to_device_ratio: int
+    ) -> Tuple[type, dict]:
+        """MiniMax-M3.1's page-row host pool's class (host_cls, the stock one) and
+        the arguments a subclass changes."""
+        return host_cls, dict(host_to_device_ratio=host_to_device_ratio)
 
     def _dsv4_host_pool(self, num_host_pages: int) -> Tuple[type, dict]:
         """The DeepSeek-V4 ratio-4 host pool's class and the arguments a subclass
@@ -1475,6 +1485,15 @@ class HiSparseCoordinator:
             req_idx = int(req_pool_indices_cpu[i])
             skip.append(self._skip_first_backup[req_idx])
             self._skip_first_backup[req_idx] = False
+        # Rows a subclass copies to host another way (HiPage's resident requests).
+        kept = set(
+            self._eager_backup_rows(
+                [i for i in range(len(skip)) if not skip[i]],
+                seq_lens_cpu,
+                req_pool_indices_cpu,
+            )
+        )
+        skip = [i not in kept for i in range(len(skip))]
         plan = self.nvfp4_pages.plan_page_backups(
             seq_lens_cpu, req_pool_indices_cpu, skip
         )
