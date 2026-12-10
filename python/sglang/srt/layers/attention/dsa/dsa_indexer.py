@@ -1763,11 +1763,14 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         if dcp_size > 1:
             # attention reads local KV slots and their counts
+            # HiPage under a split context: where this GPU keeps each page (a
+            # device frame or a host page), not the page's logical id.
+            resident_page_table = getattr(metadata, "resident_page_table", None)
             topk_result = dcp_local_topk(
                 logits[:q_offset],
                 seqlens_32_2d.view(-1)[:q_offset],
                 seqlens_32.view(-1)[:q_offset],
-                block_tables,
+                block_tables if resident_page_table is None else resident_page_table,
                 self.index_topk,
                 page_size,
                 metadata.attn_metadata.topk_v2_plan,

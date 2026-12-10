@@ -155,7 +155,8 @@ class HiPagePagingManager:
             coordinator.hs_el["k_max"] + P
         ) // P  # frames of the band too
         self._host_pages = va.host_rows // P
-        if (self.host_row0 + va.host_rows) >= 2**31:
+        # Split context: the top-k emits widened slots (row * count + shard) as int32.
+        if (self.host_row0 + va.host_rows) * self._shard().count >= 2**31:
             raise RuntimeError("HiSparse paged: row indices past int32")
         # one entry per logical page of rows (the allocator's map, its padding page included)
         log_pages = coordinator.token_to_kv_pool_allocator.hs_logical_rows() // P + 1

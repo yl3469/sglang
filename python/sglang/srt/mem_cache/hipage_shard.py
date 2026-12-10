@@ -15,6 +15,8 @@ from __future__ import annotations
 import msgspec
 import torch
 
+from sglang.srt.environ import envs
+
 
 class HiPageShardView(msgspec.Struct, frozen=True):
     count: int = 1  # GPUs a context is split over
@@ -65,3 +67,16 @@ class HiPageShardView(msgspec.Struct, frozen=True):
             return req_to_token[req_pool_idx, start:end:step]
         n = self.count
         return req_to_token[req_pool_idx, start * n : end * n : step * n] // n
+
+
+def current_shard_view() -> HiPageShardView:
+    """This worker's share of a split context for HiPage's pools: no split unless
+    SGLANG_HISPARSE_PAGED_DCP is on and the worker runs with --dcp-size > 1."""
+    from sglang.srt.runtime_context import get_parallel
+
+    parallel = get_parallel()
+    if envs.SGLANG_HISPARSE_PAGED_DCP.get() and parallel.attn_dcp_size > 1:
+        return HiPageShardView(
+            count=parallel.attn_dcp_size, rank=parallel.attn_dcp_rank
+        )
+    return HiPageShardView()

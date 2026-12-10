@@ -200,12 +200,13 @@ class HiSparseTokenToKVPoolAllocator(HiSparseAllocatorBase):
     def configure_spec_scratch(
         self, capacity: int, *, device_buffer_size: int = 0
     ) -> None:
-        if any(
-            size < 0 or size % self.page_size for size in (capacity, device_buffer_size)
-        ):
+        # Device rows: pages of hisparse_page_size (HiPage's split context pages
+        # its rows apart from the tokens page_size counts).
+        P = self.hisparse_page_size
+        if any(size < 0 or size % P for size in (capacity, device_buffer_size)):
             raise ValueError(
                 "HiSparse spec scratch and device buffer sizes must be "
-                f"non-negative multiples of page_size={self.page_size}."
+                f"non-negative multiples of page_size={P}."
             )
         self._spec_scratch_capacity = capacity
         self._spec_device_buffer_size = device_buffer_size if capacity else 0

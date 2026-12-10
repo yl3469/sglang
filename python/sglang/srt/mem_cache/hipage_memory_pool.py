@@ -6,6 +6,7 @@ from typing import List, Optional, Union
 import torch
 
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+from sglang.kernels.ops.kvcache.hipage_resident import translate_split_locations
 from sglang.srt.environ import envs
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
@@ -17,6 +18,7 @@ from sglang.srt.mem_cache.hipage_layout import (
     DSV4_VALUE_BYTES,
     HiPageRowGeometry,
 )
+from sglang.srt.mem_cache.hipage_shard import HiPageShardView, current_shard_view
 from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
 from sglang.srt.mem_cache.index_key_cache import IndexKeyCache
 from sglang.srt.mem_cache.memory_pool import (
@@ -58,9 +60,10 @@ class _MappedIndexKeyCache(IndexKeyCache):
 class HiPageDSATokenToKVPool(HiSparseDSATokenToKVPool):
     """The HiSparse device pool on mapped address ranges."""
 
-    # (class defaults for pools built without __init__: no mapped ranges)
+    # (class defaults for pools built without __init__: no mapped ranges, no split)
     _hs_el = None
     _hs_va = None
+    hs_shard = HiPageShardView()
 
     def __init__(
         self,
@@ -101,7 +104,11 @@ class HiPageDSATokenToKVPool(HiSparseDSATokenToKVPool):
         self._hs_wloc_once = bool(envs.SGLANG_HISPARSE_PAGED_WLOC_ONCE.get())
         self._hs_wloc_memo = None
         self._hs_wloc_stats = [0, 0]
+        # A context split over GPUs (Kimi-K3.1 under --dcp-size): `size` and every
+        # table of this pool count this GPU's rows; slots stay widened.
+        self.hs_shard = HiPageShardView()
         if envs.SGLANG_HISPARSE_PAGED.get():
+            self.hs_shard = current_shard_view()
             index_buf_size = int(size * host_to_device_ratio) // page_size * page_size
             host_tokens = (
                 envs.SGLANG_HISPARSE_PAGED_HOST_TOKENS.get()
@@ -172,9 +179,11 @@ class HiPageDSATokenToKVPool(HiSparseDSATokenToKVPool):
         E = el["n_ik"] * el["ik_pages"] * el["ik_page_bytes"]
         band_max = E // (self.layer_num * row) // self.page_size * self.page_size
         self.hs_peer_writable = self._nvlink_transfer_pool()
-        if self.hs_peer_writable:
-            # The transport imports one allocation per registered range, once:
-            # no rows that are mapped and unmapped at run time.
+        # The transport imports one allocation per registered range, once: no rows
+        # that are mapped and unmapped at run time. Split context: no band either
+        # (its size would have to change on every GPU of a group in the same step).
+        static_ranges = self.hs_peer_writable or self.hs_shard.split
+        if static_ranges:
             band_max = 0
         rows_max = self.size + band_max + self.page_size
         # The host pool's rows follow in the same range: MLATokenToKVPoolHost.size
@@ -202,7 +211,7 @@ class HiPageDSATokenToKVPool(HiSparseDSATokenToKVPool):
             k_max=self.size + band_max,
             kv=fam,
             # Ranges mapped once at start: no band, every index key backed.
-            pinned=self.hs_peer_writable,
+            pinned=static_ranges,
         )
         self.kv_buffer = [
             fam.view(l, rows_max * row)
@@ -236,7 +245,7 @@ class HiPageDSATokenToKVPool(HiSparseDSATokenToKVPool):
             pages * page_bytes,
             pages * page_bytes if el["pinned"] else 0,
             "ik",
-            peer_writable=el["pinned"],
+            peer_writable=self.hs_peer_writable,
         )
         # Graph capture writes dummy keys into the first pages.
         fam.grow_to((el["headroom"] + 2) * page_bytes)
@@ -269,6 +278,22 @@ class HiPageDSATokenToKVPool(HiSparseDSATokenToKVPool):
             .view(dtype)
             .view(self.layer_num, host_rows, 1, dim)
         )
+
+    def translate_loc_to_hisparse_device(
+        self, compressed_indices: torch.Tensor
+    ) -> torch.Tensor:
+        """Split context: widened logical slots -> widened slots of this shard's
+        rows (same shard, the row mapped), so the owner rule of every reader and
+        writer of the pool applies to them as it does without HiSparse."""
+        shard = self.hs_shard
+        if not shard.split:
+            return super().translate_loc_to_hisparse_device(compressed_indices)
+        mapping = self.full_to_hisparse_device_index_mapping
+        slots = compressed_indices
+        if slots.is_cuda and slots.ndim == 1:
+            return translate_split_locations(mapping, slots, shard_count=shard.count)
+        # Page tables and CPU inputs. -1 stays -1: the map's last entry is -1.
+        return mapping[slots // shard.count] * shard.count + slots % shard.count
 
     def hs_paged_geometry(self) -> HiPageRowGeometry:
         """Paging's view of the rows: one token per row of bytes_per_token bytes."""

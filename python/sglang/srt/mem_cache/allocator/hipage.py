@@ -11,6 +11,7 @@ from sglang.srt.mem_cache.allocator.hisparse import (
     HiSparseTokenToKVPoolAllocator,
 )
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
+from sglang.srt.mem_cache.hipage_shard import HiPageShardView
 from sglang.srt.mem_cache.hisparse_memory_pool import (
     HiSparseDSATokenToKVPool,
 )
@@ -114,11 +115,21 @@ class HiPageAllocatorMixin:
 class HiPageTokenToKVPoolAllocator(
     HiPageAllocatorMixin, HiSparseTokenToKVPoolAllocator
 ):
-    """The HiSparse allocator over a HiPage pool's mapped ranges."""
+    """The HiSparse allocator over a HiPage pool's mapped ranges.
+
+    Split context (Kimi-K3.1 under --dcp-size N with SGLANG_HISPARSE_PAGED_DCP):
+    the logical allocator hands out widened slots, a page of page_size * N of
+    them, as the stock DCP allocator does; the map, the device rows and the host
+    rows are this GPU's, and a row exists from the allocation of its anchor slot
+    (shard 0's) to that slot's free. page_size and size count tokens (what the
+    scheduler sees), hisparse_page_size and rows_full this GPU's rows."""
 
     _reclaimer = None  # (class default for allocators built without __init__)
 
     _buffered_prompt_tokens = 0  # (class default)
+    # (class defaults) the context is not split over GPUs; no admission ledger
+    _shard = HiPageShardView()
+    _ledger = None
 
     def __init__(
         self,
@@ -131,13 +142,16 @@ class HiPageTokenToKVPoolAllocator(
         host_to_device_ratio: int = 2,
     ):
         self._kvcache = kvcache
+        # Split context: the pool counts this GPU's rows (it was built for the shard).
+        shard = getattr(self.get_hisparse_kvcache(), "hs_shard", HiPageShardView())
+        self._shard = shard
         # a fractional ratio gives a page-aligned integer logical size (the index-K buffer uses the same rule)
         self._size_full = int(size * host_to_device_ratio) // page_size * page_size
         self._size_hisparse = size
         self.compress_ratio = 1
         self.dtype = dtype
         self.device = device
-        self.page_size = page_size
+        self.page_size = shard.tokens(page_size)
         self.need_sort = need_sort
         self._spec_scratch_capacity = 0
         self._spec_device_buffer_size = 0
@@ -150,7 +164,7 @@ class HiPageTokenToKVPoolAllocator(
             current_platform.get_paged_allocator_cls() or PagedTokenToKVPoolAllocator
         )
         self.logical_attn_allocator = paged_allocator_cls(
-            self._size_full,
+            shard.tokens(self._size_full),
             self.page_size,
             self.dtype,
             self.device,
@@ -163,18 +177,23 @@ class HiPageTokenToKVPoolAllocator(
         self._hs_el = getattr(self.get_hisparse_kvcache(), "_hs_el", None)
         self.hisparse_attn_allocator = paged_allocator_cls(
             self._hs_el["k_max"] if self._hs_el else self._size_hisparse,
-            self.page_size,
+            self.hisparse_page_size,
             self.dtype,
             self.device,
             kvcache,
             need_sort,
         )
+        if shard.split and (self._hs_el is None or not self._hs_el["pinned"]):
+            raise ValueError(
+                "HiPage with a split context needs the HiPage pool on static ranges."
+            )
         if self._hs_el is not None:
             self._hs_el_init_limits()
+        # One entry per logical row of this GPU (no split: per logical slot).
         self.full_to_hisparse_device_index_mapping = torch.cat(
             [
                 torch.zeros(
-                    self._size_full + self.page_size,
+                    self._size_full + self.hisparse_page_size,
                     dtype=torch.int64,
                     device=self.device,
                 ),
@@ -241,6 +260,32 @@ class HiPageTokenToKVPoolAllocator(
             )
         return fits
 
+    @property
+    def hisparse_page_size(self) -> int:
+        """Rows of this GPU per page; page_size counts tokens (the same without a split)."""
+        return self.page_size // self._shard.count
+
+    @property
+    def shard(self) -> HiPageShardView:
+        return self._shard
+
+    @property
+    def size_full(self) -> int:
+        return self._shard.tokens(self._size_full)
+
+    @property
+    def size(self) -> int:
+        return self._shard.tokens(self._size_full)
+
+    @property
+    def rows_full(self) -> int:
+        """Logical rows of this GPU: what the map and the paging tables are sized by."""
+        return self._size_full
+
+    def set_ledger(self, ledger) -> None:
+        """Split context: admission reads the numbers every GPU of the group agrees on."""
+        self._ledger = ledger
+
     def device_free_slots(self) -> int:
         return self._device_free()
 
@@ -251,6 +296,8 @@ class HiPageTokenToKVPoolAllocator(
         return self.hisparse_attn_allocator.available_size() + spare
 
     def available_size(self) -> int:
+        if self._ledger is not None:
+            return self._ledger.available_tokens()
         if self._reclaimer is not None and self._reclaimer.hs_exclusive is True:
             return self._exclusive_available_size()
         # Device slots that moving resident pages to host would free count as available for admission.
@@ -264,7 +311,7 @@ class HiPageTokenToKVPoolAllocator(
                 + max(0, self.logical_attn_allocator.num_pages - el["log_max_page"])
                 * self.page_size
             )
-            band = self._hs_el_mapped_rows() - (el["k_min"] + self.page_size)
+            band = self._hs_el_mapped_rows() - (el["k_min"] + self.hisparse_page_size)
             return min(logical, self._device_free() + reclaimable - max(0, band))
         return min(
             self.logical_attn_allocator.available_size(),
@@ -284,18 +331,20 @@ class HiPageTokenToKVPoolAllocator(
 
     def holds_request_tokens(self) -> bool:
         """Whether a request holds logical slots, which it gives back when it ends."""
+        if self._ledger is not None:
+            return self._ledger.holds_request_tokens()
         logical = self.logical_attn_allocator
         free = logical.available_size()
         if self._hs_el is not None:  # logical pages past the mapped index keys are free
             free += (
                 max(0, logical.num_pages - self._hs_el["log_max_page"]) * self.page_size
             )
-        return free < self._size_full
+        return free < self.size_full
 
     def _exclusive_device_free(self) -> int:
         """Free device slots of the static layout (the band is lent memory)."""
         el = self._hs_el
-        band = self._hs_el_mapped_rows() - (el["k_min"] + self.page_size)
+        band = self._hs_el_mapped_rows() - (el["k_min"] + self.hisparse_page_size)
         return self._device_free() - max(0, band)
 
     def _exclusive_available_size(self) -> int:
@@ -323,11 +372,11 @@ class HiPageTokenToKVPoolAllocator(
         (the chunk granularity does not divide a page of rows); the paging
         tables hold one entry per frame up to that page."""
         el = self._hs_el
-        return min(el["kv"].mapped // el["row"], el["k_max"] + self.page_size)
+        return min(el["kv"].mapped // el["row"], el["k_max"] + self.hisparse_page_size)
 
     def _hs_el_init_limits(self) -> None:
         el = self._hs_el
-        P = self.page_size
+        P = self.hisparse_page_size
         el["dev_max_page"] = self._hs_el_mapped_rows() // P - 1
         el["log_max_page"] = min(
             self.logical_attn_allocator.num_pages,
@@ -380,7 +429,7 @@ class HiPageTokenToKVPoolAllocator(
         )
         key = "dev_max_page" if which == "dev" else "log_max_page"
         if which == "dev":
-            new_max = min(new_max, el["k_max"] // self.page_size)
+            new_max = min(new_max, el["k_max"] // self.hisparse_page_size)
         old = el[key]
         if new_max > old:
             alloc.merge_and_sort_free()  # under the old limit: freed pages above it are dropped, not duplicated
@@ -429,7 +478,7 @@ class HiPageTokenToKVPoolAllocator(
         )
 
     def alloc_device_buffer(self, allocated_indices, need_size: int):
-        assert need_size % self.page_size == 0
+        assert need_size % self.hisparse_page_size == 0
         # clear original reference and isolate the buffer from outside addressing, allocate new buffer if needed
         hisparse_indices = self.full_to_hisparse_device_index_mapping[allocated_indices]
         self.full_to_hisparse_device_index_mapping[allocated_indices] = 0
@@ -446,7 +495,7 @@ class HiPageTokenToKVPoolAllocator(
 
     def _extend_device_buffer(self, hisparse_indices: torch.Tensor, need_size: int):
         # page alignment, claiming the residual space for an incomplete page
-        page_residual_length = len(hisparse_indices) % self.page_size
+        page_residual_length = len(hisparse_indices) % self.hisparse_page_size
         if page_residual_length != 0:
             hisparse_indices = torch.cat(
                 [
@@ -454,7 +503,7 @@ class HiPageTokenToKVPoolAllocator(
                     torch.arange(
                         hisparse_indices[-1] + 1,
                         hisparse_indices[-1]
-                        + self.page_size
+                        + self.hisparse_page_size
                         - page_residual_length
                         + 1,
                         device=self.device,
@@ -498,7 +547,7 @@ class HiPageTokenToKVPoolAllocator(
         return self.hisparse_attn_allocator.alloc(need)
 
     def _hs_el_alloc_below_or_evict(self, need_size: int):
-        floor = self._hs_el["k_min"] + self.page_size
+        floor = self._hs_el["k_min"] + self.hisparse_page_size
         out = self.hs_alloc_below(need_size, floor)
         while (
             out is None
@@ -513,8 +562,8 @@ class HiPageTokenToKVPoolAllocator(
         could not be taken back): pages at or above the static pool are copied to fresh pages below it."""
         if self._hs_el["pinned"]:  # no band to sit in
             return slots
-        floor = self._hs_el["k_min"] + self.page_size
-        P = self.page_size
+        floor = self._hs_el["k_min"] + self.hisparse_page_size
+        P = self.hisparse_page_size
         high = slots >= floor
         if not bool(high.any()):
             return slots
@@ -543,7 +592,8 @@ class HiPageTokenToKVPoolAllocator(
             return
         alloc = self.hisparse_attn_allocator
         # Taken at pre-allocation on the schedule stream, given back by a release on its own.
-        pages = handed_over(slots)[:: self.page_size] // self.page_size
+        P = self.hisparse_page_size
+        pages = handed_over(slots)[::P] // P
         if self._hs_el is None or alloc.free_group is not None:
             alloc.free_page_ids(pages)
         else:
@@ -568,23 +618,26 @@ class HiPageTokenToKVPoolAllocator(
             > self.logical_attn_allocator.available_size() // self.page_size
         ):
             return None
+        # A logical page is a page of rows on every shard (no split: of tokens).
+        P = self.hisparse_page_size
         if (
             self._hs_el is not None
             and self._reclaimer is not None
-            and num_new_pages
-            > self.hisparse_attn_allocator.available_size() // self.page_size
+            and num_new_pages > self.hisparse_attn_allocator.available_size() // P
         ):  # keep the index-K this allocation's logical pages need (ensure_logical just mapped it)
             self._reclaimer.hs_el_grow_band(keep_extra=num_new_pages)
         if (
             self._reclaimer is not None  # move resident pages to host to make room
-            and num_new_pages
-            > self.hisparse_attn_allocator.available_size() // self.page_size
+            and num_new_pages > self.hisparse_attn_allocator.available_size() // P
         ):
-            self._reclaimer.reclaim_device(num_new_pages * self.page_size)
-        if (
-            num_new_pages
-            > self.hisparse_attn_allocator.available_size() // self.page_size
-        ):
+            self._reclaimer.reclaim_device(num_new_pages * P)
+        if num_new_pages > self.hisparse_attn_allocator.available_size() // P:
+            if self._ledger is not None:
+                # A None here would be this GPU's answer alone: the others allocated.
+                raise RuntimeError(
+                    "HiPage (split context): no device frames for "
+                    f"{num_new_pages} pages the ledger admitted"
+                )
             return None
 
         logical_indices = self.logical_attn_allocator.alloc_extend(
@@ -597,20 +650,23 @@ class HiPageTokenToKVPoolAllocator(
         )
         assert logical_indices is not None, "Logical allocation failed in alloc_extend"
 
-        hisparse_last_loc = self.get_last_loc_hisparse_device(last_loc)
+        # Device rows mirror the logical rows the chunk opens (no split: every slot).
+        shard = self._shard
+        logical_rows = shard.anchor_rows(logical_indices)
+        hisparse_last_loc = self.get_last_loc_hisparse_device(shard.row_of(last_loc))
         hisparse_indices = self.hisparse_attn_allocator.alloc_extend(
-            prefix_lens,
-            prefix_lens_cpu,
-            seq_lens,
-            seq_lens_cpu,
+            shard.extent(prefix_lens),
+            shard.extent(prefix_lens_cpu),
+            shard.extent(seq_lens),
+            shard.extent(seq_lens_cpu),
             hisparse_last_loc,
-            len(logical_indices),
+            len(logical_rows),
             num_new_pages=num_new_pages,
         )
         assert hisparse_indices is not None, (
             "Hisparse allocation failed in alloc_extend"
         )
-        self.full_to_hisparse_device_index_mapping[logical_indices] = hisparse_indices
+        self.full_to_hisparse_device_index_mapping[logical_rows] = hisparse_indices
         return logical_indices
 
     def alloc_decode(
@@ -624,12 +680,14 @@ class HiPageTokenToKVPoolAllocator(
         return super().alloc_decode(seq_lens, seq_lens_cpu, last_loc)
 
     def free_hisparse(self, free_indices: torch.Tensor):
-        hisparse_indices = self._kvcache._translate_loc_to_hisparse_device(free_indices)
+        # Split context: a row goes when its anchor slot does (no split: every slot is a row).
+        free_rows = self._shard.anchor_rows(free_indices)
+        hisparse_indices = self._kvcache._translate_loc_to_hisparse_device(free_rows)
         hisparse_indices = hisparse_indices[hisparse_indices > 0]
         if self.host_row0 is not None:  # pages on host hold no device slot
             hisparse_indices = hisparse_indices[hisparse_indices < self.host_row0]
         self.free_hisparse_indices(hisparse_indices)
-        self.full_to_hisparse_device_index_mapping[free_indices] = 0
+        self.full_to_hisparse_device_index_mapping[free_rows] = 0
 
     def clear(self):
         self.release_ended_requests()

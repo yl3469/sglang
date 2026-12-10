@@ -37,6 +37,7 @@ from sglang.srt.mem_cache.allocator.hisparse import (
     DeepSeekV4HiSparseTokenToKVPoolAllocator,
     HiSparseTokenToKVPoolAllocator,
 )
+from sglang.srt.mem_cache.hipage_ledger import HiPageLedger
 from sglang.srt.mem_cache.hipage_memory_pool import (
     HiPageC4DevicePool,
     HiPageDSATokenToKVPool,
@@ -514,6 +515,8 @@ class HiPageCoordinator(HiSparseCoordinator):
     hs_resident_only = False
     # the context is not split over GPUs
     shard = HiPageShardView()
+    # split context: the admission numbers every GPU agrees on
+    ledger = None
     hs_host_scarce = False
     paging = None
     # the pool's row geometry under paged residency
@@ -597,6 +600,16 @@ class HiPageCoordinator(HiSparseCoordinator):
                 "SGLANG_HISPARSE_PAGED_RESIDENT_ONLY needs SGLANG_HISPARSE_PAGED, "
                 "SGLANG_HISPARSE_PAGED_EXCLUSIVE and "
                 "SGLANG_HISPARSE_PAGED_SHORT_RESIDENT."
+            )
+        # A context split over several GPUs (Kimi-K3.1 under --dcp-size): this
+        # GPU's share; the allocator and the pool were built for it.
+        shard = getattr(self.token_to_kv_pool_allocator, "shard", None)
+        self.shard = shard if isinstance(shard, HiPageShardView) else HiPageShardView()
+        self.hs_split = self.shard.split
+        if self.shard.split:
+            check_split_paged_supported(
+                resident_only=self.hs_resident_only,
+                num_draft_tokens=num_draft_tokens,
             )
         if self.hs_short_resident and isinstance(
             self.token_to_kv_pool_allocator, HiSparseTokenToKVPoolAllocator
@@ -706,11 +719,26 @@ class HiPageCoordinator(HiSparseCoordinator):
             self.hs_geo = self.mem_pool_device.hs_paged_geometry()
             # Built last: it reads the shared-index groups and the band's limits.
             self.paging = HiPagePagingManager(self)
+            if self.shard.split:
+                # The schedulers of a group decide alike only on numbers they all hold.
+                self.ledger = HiPageLedger(self)
+                self.token_to_kv_pool_allocator.set_ledger(self.ledger)
+                self._audit_every = envs.SGLANG_HISPARSE_PAGED_LOCKSTEP_AUDIT.get()
+                self._audit_steps = 0
+                logger.info(
+                    "HiSparse paged: split context, shard %d of %d (%d logical pages, "
+                    "%d device frames, %d host pages per GPU)",
+                    self.shard.rank,
+                    self.shard.count,
+                    self.ledger.logical_pages,
+                    self.ledger.device_pages,
+                    self.ledger.host_pages,
+                )
             if self.hs_exclusive:
                 # Not every token has a host slot: a prompt that stays buffered
                 # is charged its host rows at admission and takes them then.
                 self.hs_host_scarce = (
-                    self.mem_pool_host.size < self.token_to_kv_pool_allocator.size_full
+                    self.mem_pool_host.size < self.token_to_kv_pool_allocator.rows_full
                 )
                 if self.hs_host_scarce and not self.hs_short_resident:
                     self.token_to_kv_pool_allocator._buffered_prompt_tokens = (
@@ -719,7 +747,7 @@ class HiPageCoordinator(HiSparseCoordinator):
                 logger.info(
                     "HiSparse paged: exclusive placement on (logical pool %d tokens, "
                     "host pool %d tokens, device pool %d tokens + band)",
-                    self.token_to_kv_pool_allocator.size_full,
+                    self.token_to_kv_pool_allocator.rows_full,
                     self.mem_pool_host.size,
                     self.mem_pool_device.size,
                 )
@@ -948,7 +976,9 @@ class HiPageCoordinator(HiSparseCoordinator):
         table = resident_page_table(
             page_table=page_table,
             mapping=self.token_to_kv_pool_allocator.full_to_hisparse_device_index_mapping,
-            seq_lens=seq_lens,
+            # Split context: the table's pages are pages of rows, the same on
+            # every shard.
+            seq_lens=self.shard.extent(seq_lens),
             page_size=self.page_size,
         )
         self._hs_pt_memo = (key, table)
@@ -1491,6 +1521,11 @@ class HiPageCoordinator(HiSparseCoordinator):
         if not rpi or any(r not in res for r in rpi):
             self._hs_lean[1] += 1
             return False
+        if self.shard.split:
+            self._hs_split_decode(
+                seq_lens, out_cache_loc, req_pool_indices, seq_lens_cpu
+            )
+            return True
         page = self.mem_pool_device.page_size
         dev = self.token_to_kv_pool_allocator.hisparse_attn_allocator
         need_pages = sum(1 for s in seq_lens_cpu.tolist() if (s - 1) % page == 0)
@@ -1523,6 +1558,76 @@ class HiPageCoordinator(HiSparseCoordinator):
             new_locs
         )
         return True
+
+    def _hs_split_decode(
+        self, seq_lens, out_cache_loc, req_pool_indices, seq_lens_cpu
+    ) -> None:
+        """Split context, every request resident: a decode step opens a row for the
+        requests whose new position is shard 0's, next to their previous row or on a
+        fresh page. The same requests on every GPU; the other new tokens' rows exist."""
+        shard = self.shard
+        page = self.page_size
+        lens = seq_lens_cpu.tolist()
+        grow = [i for i, s in enumerate(lens) if (s - 1) % shard.count == 0]
+        self._hs_lean[0] += 1
+        self._resident_steps += 1
+        if not grow:
+            return
+        row_lens_cpu = torch.tensor(
+            [shard.extent(lens[i]) for i in grow], dtype=seq_lens_cpu.dtype
+        )
+        need_pages = sum(1 for n in row_lens_cpu.tolist() if (n - 1) % page == 0)
+        dev = self.token_to_kv_pool_allocator.hisparse_attn_allocator
+        if need_pages * page > dev.available_size() and not self.reclaim_device(
+            need_pages * page
+        ):
+            raise RuntimeError(
+                "HiSparse paged (split context): no device frames for a decode step "
+                f"that was admitted ({need_pages} pages)"
+            )
+        idx = self._gpu_rows(grow)
+        grow_lens = seq_lens[idx]
+        mapping = self.token_to_kv_pool_allocator.full_to_hisparse_device_index_mapping
+        # The previous row's anchor is `count` positions before the new token.
+        prev_rows = shard.row_of(
+            self.req_to_token_pool.req_to_token[
+                req_pool_indices[idx], grow_lens - 1 - shard.count
+            ].to(torch.int64)
+        )
+        new_locs = dev.alloc_decode(
+            shard.extent(grow_lens), row_lens_cpu, mapping[prev_rows]
+        )
+        if new_locs is None:
+            raise RuntimeError("HiSparse split decode allocation failed")
+        mapping[shard.row_of(out_cache_loc[idx].to(torch.int64))] = new_locs
+
+    def _lockstep_tick(self) -> None:
+        if self.ledger is None or self._audit_every <= 0:
+            return
+        self._audit_steps += 1
+        if self._audit_steps % self._audit_every == 0:
+            self.lockstep_audit()
+
+    def lockstep_audit(self) -> None:
+        """Split context: the GPUs of the group hold the same ledger, or all of them
+        stop here (a difference would otherwise surface as a hang in a model
+        collective)."""
+        digest = self.ledger.digest()
+        low, high = self._group_min_max(digest)
+        if low != high:
+            raise RuntimeError(
+                "HiSparse paged (split context): the GPUs of a group no longer agree "
+                f"on their admission ledgers (digest {digest}, group min {low}, max "
+                f"{high}; live and movable pages here {self.ledger.counts()})"
+            )
+
+    def _group_min_max(self, value: int) -> Tuple[int, int]:
+        pair = torch.tensor([value, -value], dtype=torch.int64, device="cpu")
+        if self.tp_world_size > 1:
+            torch.distributed.all_reduce(
+                pair, op=torch.distributed.ReduceOp.MIN, group=self.tp_group
+            )
+        return int(pair[0]), -int(pair[1])
 
     def _resident_decode_locs(
         self,
@@ -1607,13 +1712,22 @@ class HiPageCoordinator(HiSparseCoordinator):
         seq_lens_cpu: torch.Tensor,
         req_pool_indices_cpu: torch.Tensor,
     ) -> bool:
-        return self.enable_resident and self._hs_lean_decode(
+        if not self.enable_resident:
+            return False
+        if self._hs_lean_decode(
             seq_lens,
             out_cache_loc,
             req_pool_indices,
             seq_lens_cpu,
             req_pool_indices_cpu,
-        )
+        ):
+            return True
+        if self.shard.split and len(seq_lens_cpu) > 0:
+            raise RuntimeError(
+                "HiSparse paged (split context): a decode batch holds a request that "
+                "is not resident"
+            )
+        return False
 
     def _eager_backup_previous_token(
         self,
@@ -1627,6 +1741,7 @@ class HiPageCoordinator(HiSparseCoordinator):
         )
         if self.enable_resident:
             self.paging.step()
+            self._lockstep_tick()
 
     def _eager_backup_rows(
         self,
@@ -1671,6 +1786,11 @@ class HiPageCoordinator(HiSparseCoordinator):
         if not self.enable_resident or self.decode_producer_stream is None:
             return False
         if req.hisparse_staging:  # no forward has read its rows: released at once
+            return False
+        if self.shard.split:
+            # When a deferred release runs depends on this GPU's streams; the request
+            # slot and the logical slots it frees are what every scheduler of the
+            # group counts.
             return False
         rid = req.kv.req_pool_idx
         if rid in self._release_pending:  # ended again before its release ran
@@ -1833,6 +1953,30 @@ class HiPageCoordinator(HiSparseCoordinator):
         if self._pool_layer_index is None:
             return layer_id
         return self._pool_layer_index[layer_id]
+
+
+def check_split_paged_supported(*, resident_only: bool, num_draft_tokens: int) -> None:
+    """Refuse what HiPage under a split context (--dcp-size > 1 with
+    SGLANG_HISPARSE_PAGED_DCP) does not cover yet, before paging is built."""
+    from sglang.srt.runtime_context import get_disagg
+
+    what = None
+    if not resident_only:
+        what = (
+            "the buffered path (set SGLANG_HISPARSE_PAGED_RESIDENT_ONLY, "
+            "SGLANG_HISPARSE_PAGED_EXCLUSIVE and SGLANG_HISPARSE_PAGED_SHORT_RESIDENT)"
+        )
+    elif num_draft_tokens > 0:
+        what = "speculative decoding (DFLASH)"
+    elif envs.SGLANG_HISPARSE_PAGED_ROWCACHE_ROWS.get():
+        what = "SGLANG_HISPARSE_PAGED_ROWCACHE_ROWS"
+    elif get_disagg().disaggregation_mode not in (None, "null"):
+        what = "PD disaggregation"
+    if what is not None:
+        raise ValueError(
+            f"SGLANG_HISPARSE_PAGED with a split context (--dcp-size > 1) does not "
+            f"support {what} yet."
+        )
 
 
 def check_dsv4_paged_supported(*, num_draft_tokens: int) -> None:

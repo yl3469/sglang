@@ -557,6 +557,8 @@ class HiSparseCoordinator:
     # replaces these and the hooks below.
     spec_swap_cls = HiSparseSpecSwapManager
     enable_resident = False
+    # Whether the context is split over GPUs (--dcp-size; HiPage only).
+    hs_split = False
 
     def __init__(
         self,

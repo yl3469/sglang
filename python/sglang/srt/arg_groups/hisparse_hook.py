@@ -111,6 +111,22 @@ def validate_hisparse_feature_combos(server_args: ServerArgs) -> None:
         )
 
 
+def validate_hisparse_dcp(cfg) -> None:
+    """A context split over GPUs (--dcp-size > 1) needs HiPage's split form: the
+    stock HiSparse pools, allocator and host pool have no DCP translation."""
+    if (getattr(cfg, "dcp_size", 1) or 1) <= 1:
+        return
+    from sglang.srt.environ import envs
+
+    if envs.SGLANG_HISPARSE_PAGED.get() and envs.SGLANG_HISPARSE_PAGED_DCP.get():
+        return
+    raise ValueError(
+        "--enable-hisparse with --dcp-size > 1 needs HiPage's split context "
+        "(SGLANG_HISPARSE_PAGED=1 SGLANG_HISPARSE_PAGED_DCP=1, in resident-only "
+        "mode): the stock HiSparse pools have no DCP translation."
+    )
+
+
 def validate_hisparse(server_args: ServerArgs) -> None:
     """Validate --enable-hisparse constraints (model class, radix cache, DSA backend)."""
 
@@ -137,6 +153,7 @@ def validate_hisparse(server_args: ServerArgs) -> None:
         "Hierarchical sparse attention currently requires --disable-radix-cache."
     )
     validate_hisparse_feature_combos(server_args)
+    validate_hisparse_dcp(cfg)
 
     algorithm = cfg.speculative_algorithm
     if algorithm is not None and algorithm.upper() != "NONE":
