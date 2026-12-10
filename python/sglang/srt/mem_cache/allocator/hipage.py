@@ -158,7 +158,7 @@ class HiPageTokenToKVPoolAllocator(
             need_sort,
         )
         # the device allocator spans the band too; only mapped pages are handed out
-        self._hs_el = getattr(kvcache, "_hs_el", None)
+        self._hs_el = getattr(self._hs_range_pool(kvcache), "_hs_el", None)
         self.hisparse_attn_allocator = paged_allocator_cls(
             self._hs_el["k_max"] if self._hs_el else self._size_hisparse,
             self.page_size,
@@ -187,6 +187,18 @@ class HiPageTokenToKVPoolAllocator(
         self._kvcache.register_mapping(
             weakref.proxy(self.full_to_hisparse_device_index_mapping)
         )
+
+    @staticmethod
+    def _hs_range_pool(kvcache):
+        """The pool that holds the mapped ranges: the pool itself."""
+        return kvcache
+
+    @property
+    def _hs_band(self) -> bool:
+        """The range lends a band of an index-key reservation (DSA), which grows
+        and is taken back as logical pages come into use. A range without index
+        keys (MiniMax-M3) maps its device rows once and every logical page."""
+        return self._hs_el is not None and self._hs_el.get("ik") is not None
 
     def request_slot_reserve(
         self, *, has_req_pool_slot: bool, prefill_tokens: int = 0
@@ -327,10 +339,15 @@ class HiPageTokenToKVPoolAllocator(
         el = self._hs_el
         P = self.page_size
         el["dev_max_page"] = self._hs_el_mapped_rows() // P - 1
-        el["log_max_page"] = min(
-            self.logical_attn_allocator.num_pages,
-            el["ik"].mapped // el["ik_page_bytes"] - 1,
-        )
+        if el["ik"] is None:
+            # No index keys in the range (MiniMax-M3: its index pools are
+            # allocated whole): every logical page is usable.
+            el["log_max_page"] = self.logical_attn_allocator.num_pages
+        else:
+            el["log_max_page"] = min(
+                self.logical_attn_allocator.num_pages,
+                el["ik"].mapped // el["ik_page_bytes"] - 1,
+            )
         self._hs_el_filter(self.hisparse_attn_allocator, el["dev_max_page"])
         self._hs_el_filter(self.logical_attn_allocator, el["log_max_page"])
         for alloc, key in (
@@ -409,7 +426,7 @@ class HiPageTokenToKVPoolAllocator(
         extend_num_tokens: int,
     ):
         """Allocate only logical indices without hisparse device indices."""
-        if self._hs_el is not None and self._reclaimer is not None:
+        if self._hs_band and self._reclaimer is not None:
             self._reclaimer.hs_el_ensure_logical(
                 get_num_new_pages(
                     seq_lens=seq_lens_cpu,
@@ -559,7 +576,7 @@ class HiPageTokenToKVPoolAllocator(
         num_new_pages = get_num_new_pages(
             seq_lens=seq_lens_cpu, page_size=self.page_size, prefix_lens=prefix_lens_cpu
         )
-        if self._hs_el is not None and self._reclaimer is not None:
+        if self._hs_band and self._reclaimer is not None:
             self._reclaimer.hs_el_ensure_logical(num_new_pages)
         if (
             num_new_pages
@@ -567,7 +584,7 @@ class HiPageTokenToKVPoolAllocator(
         ):
             return None
         if (
-            self._hs_el is not None
+            self._hs_band
             and self._reclaimer is not None
             and num_new_pages
             > self.hisparse_attn_allocator.available_size() // self.page_size
@@ -617,7 +634,7 @@ class HiPageTokenToKVPoolAllocator(
         seq_lens_cpu: torch.Tensor,
         last_loc: torch.Tensor,  # last_loc for full layers
     ):
-        if self._hs_el is not None and self._reclaimer is not None:
+        if self._hs_band and self._reclaimer is not None:
             self._reclaimer.hs_el_ensure_logical(len(seq_lens_cpu) + 1)
         return super().alloc_decode(seq_lens, seq_lens_cpu, last_loc)
 
@@ -641,6 +658,22 @@ class HiPageTokenToKVPoolAllocator(
                 self.hisparse_attn_allocator, self._hs_el["dev_max_page"]
             )
             self._hs_el_filter(self.logical_attn_allocator, self._hs_el["log_max_page"])
+
+
+class HiPageM3TokenToKVPoolAllocator(HiPageTokenToKVPoolAllocator):
+    """The HiSparse allocator over MiniMax-M3's HiPageMHAMainPool: the wrapper
+    pool (MiniMaxSparseKVPool) keeps its offloaded layers in the main pool,
+    which holds the range, mapped once (no band)."""
+
+    @staticmethod
+    def _hs_range_pool(kvcache):
+        return kvcache.main_pool
+
+    def hs_copy_rows(self, src: torch.Tensor, dst: torch.Tensor) -> None:
+        """copy device rows src -> dst in every layer's K and V."""
+        pool = self._kvcache.main_pool
+        for buf in (*pool.k_buffer, *pool.v_buffer):
+            buf[dst] = buf[src]
 
 
 class HiPageDSV4TokenToKVPoolAllocator(

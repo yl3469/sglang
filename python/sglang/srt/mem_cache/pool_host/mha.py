@@ -1376,6 +1376,7 @@ class HiSparseMHATokenToKVPoolHost(HiSparseHostPoolMixin, MHATokenToKVPoolHost):
         device_capacity_tokens: int,
         start_layer: int,
         end_layer: int,
+        pin_memory: bool = True,
     ):
         super().__init__(
             buffer_info=buffer_info,
@@ -1383,6 +1384,7 @@ class HiSparseMHATokenToKVPoolHost(HiSparseHostPoolMixin, MHATokenToKVPoolHost):
             host_size=0,
             page_size=page_size,
             layout="layer_first",
+            pin_memory=pin_memory,
             device_capacity_tokens=device_capacity_tokens,
             start_layer=start_layer,
             end_layer=end_layer,

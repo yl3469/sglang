@@ -627,7 +627,8 @@ class HiSparseCoordinator:
                     f"got {self.mem_pool_device.head_num}. Increase the "
                     "tensor-parallel size."
                 )
-                self.mem_pool_host = HiSparseMHATokenToKVPoolHost(
+                host_cls, host_kwargs = self._mha_host_pool(host_to_device_ratio)
+                self.mem_pool_host = host_cls(
                     buffer_info=self.mem_pool_device.get_device_pool_infos()[
                         0
                     ].buffer_info,
@@ -636,8 +637,8 @@ class HiSparseCoordinator:
                     else self.mem_pool_device.host_capacity_tokens,
                     start_layer=self.mem_pool_device.start_layer,
                     end_layer=self.mem_pool_device.end_layer,
-                    host_to_device_ratio=host_to_device_ratio,
                     page_size=self.mem_pool_device.page_size,
+                    **host_kwargs,
                 )
                 self.item_size_bytes = self.mem_pool_device.bytes_per_token_k
             else:
@@ -776,6 +777,13 @@ class HiSparseCoordinator:
     def _mla_host_pool(self, host_to_device_ratio: int) -> Tuple[type, dict]:
         """The MLA host pool's class and the arguments a subclass changes."""
         return MLATokenToKVPoolHost, dict(host_to_device_ratio=host_to_device_ratio)
+
+    def _mha_host_pool(self, host_to_device_ratio: int) -> Tuple[type, dict]:
+        """MiniMax-M3's MHA host pool's class and the arguments a subclass
+        changes."""
+        return HiSparseMHATokenToKVPoolHost, dict(
+            host_to_device_ratio=host_to_device_ratio
+        )
 
     def _dsv4_host_pool(self, num_host_pages: int) -> Tuple[type, dict]:
         """The DeepSeek-V4 ratio-4 host pool's class and the arguments a subclass

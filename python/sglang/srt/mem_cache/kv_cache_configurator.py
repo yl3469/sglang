@@ -58,6 +58,7 @@ from sglang.srt.mem_cache.allocator import (
 )
 from sglang.srt.mem_cache.allocator.hipage import (
     HiPageDSV4TokenToKVPoolAllocator,
+    HiPageM3TokenToKVPoolAllocator,
     HiPageTokenToKVPoolAllocator,
 )
 from sglang.srt.mem_cache.allocator.hisparse import (
@@ -3291,11 +3292,14 @@ class KVCacheConfigurator:
                         )
 
                         hisparse_cfg = parse_hisparse_config()
-                        allocator_cls = (
-                            HiPageTokenToKVPoolAllocator
-                            if envs.SGLANG_HISPARSE_PAGED.get()
-                            else HiSparseTokenToKVPoolAllocator
-                        )
+                        allocator_cls = HiSparseTokenToKVPoolAllocator
+                        if envs.SGLANG_HISPARSE_PAGED.get():
+                            # MiniMax-M3 keeps its range in the wrapper's main pool.
+                            allocator_cls = (
+                                HiPageM3TokenToKVPoolAllocator
+                                if isinstance(token_to_kv_pool, MiniMaxSparseKVPool)
+                                else HiPageTokenToKVPoolAllocator
+                            )
                         token_to_kv_pool_allocator = allocator_cls(
                             sizes.max_total_num_tokens,
                             page_size=get_schedule().page_size,

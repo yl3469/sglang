@@ -18,8 +18,16 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.managers import hipage_coordinator as hc
 from sglang.srt.managers import hipage_paging as hp
+from sglang.srt.managers import hisparse_coordinator as hsc
+from sglang.srt.managers.hipage_coordinator import (
+    HiPageM3Coordinator,
+    _HiPageMHAHost,
+    check_minimax_paged_supported,
+)
 from sglang.srt.managers.hipage_paging import HiPagePagingManager
+from sglang.srt.mem_cache.allocator.hipage import HiPageM3TokenToKVPoolAllocator
 from sglang.srt.mem_cache.hipage_layout import HiPageRowGeometry
 from sglang.srt.mem_cache.memory_pool import MiniMaxSparseKVPool
 from sglang.srt.runtime_context import publish, reset_context
@@ -333,6 +341,370 @@ class TestPagedMiniMaxPool(_PoolCase):
         with self.assertRaisesRegex(ValueError, "float32 KV cache"):
             _minimax_pool(dtype=torch.float32)
 
+    def test_host_pool_over_the_range(self):
+        main = _minimax_pool().main_pool
+        fam = main._hs_va
+        host = _HiPageMHAHost(
+            buffer_info=main.get_device_pool_infos()[0].buffer_info,
+            device_capacity_tokens=main.size,
+            start_layer=main.start_layer,
+            end_layer=main.end_layer,
+            host_to_device_ratio=RATIO,
+            page_size=P,
+            pin_memory=False,
+            hs_device_pool=main,
+        )
+        self.assertEqual(host.size, fam.host_rows)
+        self.assertEqual(host.token_stride_size, ROW)
+        for l, lid in enumerate(SPARSE):
+            # Host slot s is row h0 + s of the layer's K and of its V region.
+            self.assertEqual(
+                host.k_buffer[l].data_ptr(),
+                main.get_key_buffer(lid)[fam.h0].data_ptr(),
+            )
+            self.assertEqual(
+                host.v_buffer[l].data_ptr(),
+                main.get_value_buffer(lid)[fam.h0].data_ptr(),
+            )
+            # the block swap-in kernel's stride check
+            self.assertEqual(
+                host.k_buffer[l].stride(0) * host.k_buffer[l].element_size(), ROW
+            )
+        self.assertEqual(
+            [r.data_ptr() for r in host.k_data_refs],
+            [int(p) for p in host.k_data_ptrs.numpy()],
+        )
+        slots = host.alloc(2 * P)  # whole pages, host slots from 0
+        self.assertEqual(slots.numel(), 2 * P)
+        self.assertEqual(host.available_size(), host.size - 2 * P)
+        host.free(slots)
+        self.assertEqual(host.available_size(), host.size)
+
+    def test_the_allocator_takes_the_range_of_the_main_pool(self):
+        pool = _minimax_pool()
+        allocator = HiPageM3TokenToKVPoolAllocator(
+            SIZE,
+            P,
+            torch.bfloat16,
+            "cpu",
+            pool,
+            need_sort=False,
+            host_to_device_ratio=RATIO,
+        )
+        el = allocator._hs_el
+        self.assertIs(el, pool.main_pool._hs_el)
+        # No index keys in a range: every logical page is usable.
+        self.assertEqual(el["log_max_page"], allocator.logical_attn_allocator.num_pages)
+        self.assertEqual(el["dev_max_page"], SIZE // P)
+        self.assertEqual(allocator.size_full, SIZE * RATIO)
+        self.assertEqual(allocator.available_size(), SIZE)
+        # The map is the main pool's (a weak reference to the allocator's).
+        self.assertEqual(
+            pool.main_pool.full_to_hisparse_device_index_mapping.data_ptr(),
+            allocator.full_to_hisparse_device_index_mapping.data_ptr(),
+        )
+        # Rows copied below the band move in K and in V.
+        main = pool.main_pool
+        main.k_buffer[1][P + 3].fill_(7.0)
+        main.v_buffer[1][P + 3].fill_(8.0)
+        allocator.hs_copy_rows(torch.tensor([P + 3]), torch.tensor([2 * P]))
+        self.assertTrue(bool((main.k_buffer[1][2 * P] == 7.0).all()))
+        self.assertTrue(bool((main.v_buffer[1][2 * P] == 8.0).all()))
+
+    def test_a_full_logical_pool_asks_for_no_band(self):
+        """With no index keys in the range there is no band to grow or take back:
+        a prefill short of logical or device pages reclaims or waits, and never
+        reaches the band's index-key arithmetic."""
+        pool = _minimax_pool()
+        allocator = HiPageM3TokenToKVPoolAllocator(
+            SIZE,
+            P,
+            torch.bfloat16,
+            "cpu",
+            pool,
+            need_sort=False,
+            host_to_device_ratio=RATIO,
+        )
+        self.assertFalse(allocator._hs_band)
+
+        def no_band(*args, **kwargs):
+            raise AssertionError("band")
+
+        reclaims = []
+        allocator.set_reclaimer(
+            SimpleNamespace(
+                hs_el_ensure_logical=no_band,
+                hs_el_grow_band=no_band,
+                reclaim_device=reclaims.append,
+            )
+        )
+        # Every device page taken: the prefill needs a reclaim, then gives up.
+        dev = allocator.hisparse_attn_allocator
+        dev.alloc(dev.available_size())
+        one = torch.tensor([0])
+        out = allocator.alloc_extend(
+            prefix_lens=one,
+            prefix_lens_cpu=one,
+            seq_lens=torch.tensor([P]),
+            seq_lens_cpu=torch.tensor([P]),
+            last_loc=torch.tensor([-1]),
+            extend_num_tokens=P,
+        )
+        self.assertIsNone(out)
+        self.assertEqual(reclaims, [P])
+
+
+def _mask_reference(*, seq_lens, req_pool_indices, resident):
+    return torch.where(resident[req_pool_indices].bool(), 0, seq_lens)
+
+
+def _translate_blocks_reference(
+    *,
+    top_k_blocks,
+    req_pool_indices,
+    seq_lens,
+    resident,
+    req_to_token,
+    mapping,
+    num_real_reqs,
+    output,
+    sparse_block_size,
+    fill_padding=False,
+):
+    B = sparse_block_size
+    if fill_padding:
+        output[int(num_real_reqs[0]) :, : top_k_blocks.shape[1] * B] = -1
+    for row in range(min(int(num_real_reqs[0]), req_pool_indices.numel())):
+        rid = int(req_pool_indices[row])
+        if not int(resident[rid]):
+            continue
+        for j, block in enumerate(top_k_blocks[row].tolist()):
+            pos = block * B + torch.arange(B)
+            ok = (block >= 0) & (pos < int(seq_lens[row]))
+            slots = mapping[
+                req_to_token[rid, pos.clamp(0, req_to_token.shape[1] - 1)].long()
+            ]
+            output[row, j * B : (j + 1) * B] = torch.where(ok, slots, -1).to(
+                torch.int32
+            )
+
+
+class _Redirects:
+    """Paging as the swap-in path sees it: records the tables it redirects."""
+
+    def __init__(self):
+        self.redirected, self.cached = [], []
+
+    def redirect(self, locs, layer_id):
+        self.redirected.append((locs.clone(), layer_id))
+        return locs + 0  # a fresh table, as the redirect kernel's output
+
+    def read_through_row_cache(self, locs, layer_id):
+        self.cached.append(layer_id)
+        return locs
+
+
+def _swap_in_coordinator(enable_resident, num_reqs=3, top_k=2, block=8):
+    """A MiniMax-M3 coordinator with request slot 1 resident and slots 0, 2 buffered."""
+    coordinator = object.__new__(HiPageM3Coordinator)
+    coordinator.is_m3_hisparse = True
+    coordinator.enable_resident = enable_resident
+    coordinator.device_buffer_size = 4 * block
+    coordinator.top_k_device_locs_buffer = torch.full(
+        (4, coordinator.device_buffer_size), -9, dtype=torch.int32
+    )
+    coordinator.req_resident = torch.tensor([0, 1, 0, 0], dtype=torch.int8)
+    context = 4 * block
+    coordinator.req_to_token_pool = SimpleNamespace(
+        req_to_token=torch.arange(4 * context, dtype=torch.int32).view(4, context)
+    )
+    h0 = 1000
+    # slot 1's first page on host (read in place), the rest on device
+    mapping = torch.arange(4 * context + 1, dtype=torch.int64) + 100
+    mapping[context : context + block] = h0 + 7 * block + torch.arange(block)
+    coordinator.token_to_kv_pool_allocator = SimpleNamespace(
+        full_to_hisparse_device_index_mapping=mapping
+    )
+    coordinator.num_real_reqs = torch.tensor([num_reqs], dtype=torch.int32)
+    coordinator.mem_pool_device = SimpleNamespace(
+        start_layer=3,
+        layer_router=SimpleNamespace(
+            read=lambda layer_id: SimpleNamespace(key=lambda: None, value=lambda: None)
+        ),
+    )
+    coordinator.mem_pool_host = SimpleNamespace(
+        k_buffer=[None] * 8, v_buffer=[None] * 8
+    )
+    L = 8
+    coordinator.req_device_buffer_tokens = torch.zeros((L, 4, 1), dtype=torch.int32)
+    coordinator.req_device_buffer_token_locs = torch.zeros((L, 4, 1), dtype=torch.int32)
+    coordinator.lru_slots = torch.zeros((L, 4, 1), dtype=torch.int16)
+    coordinator.req_to_host_pool = None
+    coordinator.item_size_bytes = ROW
+    coordinator.swap_in_block_size = 256
+    coordinator.skip_io = False
+    coordinator.paging = _Redirects()
+    return coordinator, mapping, h0
+
+
+class TestPagedMiniMaxSwapIn(CustomTestCase):
+    BLOCK = 8
+
+    def _run(self, enable_resident, variant=None, all_resident=False, num_reqs=3):
+        coordinator, mapping, h0 = _swap_in_coordinator(
+            enable_resident, num_reqs=num_reqs
+        )
+        if all_resident:
+            coordinator.req_resident.fill_(1)
+        swaps = []
+
+        def swap_in(**kw):
+            swaps.append(kw["seq_lens"].clone())
+            # the swap-in kernel's table: buffered rows' hot-buffer slots, -1 for
+            # zero-length (resident) rows
+            out = kw["top_k_device_locs"]
+            for row, n in enumerate(kw["seq_lens"].tolist()):
+                out[row] = -1 if n == 0 else 50 + row
+
+        req_pool_indices = torch.tensor([0, 1, 2])
+        seq_lens = torch.tensor([3 * self.BLOCK, 2 * self.BLOCK + 3, 4 * self.BLOCK])
+        top_k_blocks = torch.tensor([[0, 2], [0, 2], [1, -1]], dtype=torch.int32)
+        with (
+            mock.patch.object(hsc, "load_blocks_to_device_buffer_mha", swap_in),
+            mock.patch.object(hc, "mask_resident_seq_lens", _mask_reference),
+            mock.patch.object(
+                hc, "translate_resident_blocks", _translate_blocks_reference
+            ),
+            mock.patch.object(hc, "get_capture_attention_variant", lambda: variant),
+        ):
+            slots = coordinator.swap_in_selected_blocks(
+                req_pool_indices=req_pool_indices,
+                seq_lens=seq_lens,
+                top_k_blocks=top_k_blocks,
+                layer_id=5,
+                sparse_block_size=self.BLOCK,
+            )
+        return coordinator, slots, swaps, seq_lens, mapping, h0
+
+    def test_resident_rows_read_their_mapped_rows_and_buffered_rows_their_buffer(self):
+        coordinator, slots, swaps, seq_lens, mapping, h0 = self._run(True)
+        B = self.BLOCK
+        # The swap-in kernel sees the resident request with length zero.
+        (lens,) = swaps
+        self.assertEqual(lens.tolist(), [seq_lens[0], 0, seq_lens[2]])
+        # Buffered rows: what the swap-in kernel wrote.
+        self.assertTrue(bool((slots[0] == 50).all()))
+        self.assertTrue(bool((slots[2] == 52).all()))
+        # The resident row: block 0 on host (rows from h0), block 2 on device up to
+        # the length (2 blocks + 3 positions), then -1.
+        context = coordinator.req_to_token_pool.req_to_token.shape[1]
+        self.assertEqual(slots[1, :B].tolist(), (h0 + 7 * B + torch.arange(B)).tolist())
+        self.assertEqual(
+            slots[1, B : B + 3].tolist(),
+            (mapping[context + 2 * B + torch.arange(3)]).tolist(),
+        )
+        self.assertEqual(slots[1, B + 3 : 2 * B].tolist(), [-1] * (B - 3))
+        # The table goes through the redirects of the main pool's layer 5 - 3.
+        ((table, layer),) = coordinator.paging.redirected
+        self.assertEqual(layer, 2)
+        self.assertEqual(coordinator.paging.cached, [2])
+        self.assertTrue(torch.equal(table, slots))
+        self.assertEqual(tuple(slots.shape), (3, 2 * B))
+
+    def test_stock_hisparse_is_unchanged(self):
+        coordinator, slots, swaps, seq_lens, _, _ = self._run(False)
+        (lens,) = swaps
+        self.assertEqual(lens.tolist(), seq_lens.tolist())
+        self.assertEqual(coordinator.paging.redirected, [])
+        self.assertEqual(
+            slots.data_ptr(), coordinator.top_k_device_locs_buffer.data_ptr()
+        )
+        self.assertTrue(bool((slots[1] == 51).all()))
+
+    def test_the_all_resident_graph_runs_no_swap_in(self):
+        from sglang.srt.layers.attention.graph_variants import HIPAGE_RESIDENT
+
+        # Three resident requests, the last batch row CUDA-graph padding.
+        coordinator, slots, swaps, seq_lens, mapping, h0 = self._run(
+            True, variant=HIPAGE_RESIDENT, all_resident=True, num_reqs=2
+        )
+        B = self.BLOCK
+        self.assertEqual(swaps, [])
+        # Request slot 0, blocks 0 and 2: its rows on device.
+        self.assertEqual(
+            slots[0].tolist(),
+            torch.cat([mapping[:B], mapping[2 * B : 3 * B]]).tolist(),
+        )
+        # Request slot 1's first block: host rows, read in place.
+        self.assertEqual(slots[1, :B].tolist(), (h0 + 7 * B + torch.arange(B)).tolist())
+        # The padding row selects nothing (no swap-in kernel writes it here).
+        self.assertEqual(slots[2].tolist(), [-1] * (2 * B))
+        ((_, layer),) = coordinator.paging.redirected
+        self.assertEqual(layer, 2)
+
+
+class TestPagedMiniMaxRefusals(CustomTestCase):
+    def test_what_paged_minimax_does_not_cover_yet(self):
+        from sglang.srt import runtime_context
+
+        no_pd = SimpleNamespace(disaggregation_mode=None)
+        no_spec = SimpleNamespace(speculative_algorithm=None)
+        eagle = SimpleNamespace(speculative_algorithm="EAGLE3")
+        cases = (
+            (dict(num_draft_tokens=3), {}, no_pd, no_spec, "speculative decoding"),
+            ({}, {}, no_pd, eagle, "speculative decoding"),
+            ({}, {"SGLANG_HISPARSE_PAGED_EXCLUSIVE": "1"}, no_pd, no_spec, "EXCLUSIVE"),
+            (
+                {},
+                {"SGLANG_HISPARSE_PAGED_SHORT_RESIDENT": "1"},
+                no_pd,
+                no_spec,
+                "SHORT_RESIDENT",
+            ),
+            (
+                {},
+                {},
+                SimpleNamespace(disaggregation_mode="decode"),
+                no_spec,
+                "PD disaggregation",
+            ),
+        )
+        for kw, env, disagg, spec, what in cases:
+            with self.subTest(what=what, spec=spec.speculative_algorithm):
+                with (
+                    mock.patch.dict(os.environ, env),
+                    mock.patch.object(runtime_context, "get_disagg", lambda: disagg),
+                    mock.patch.object(runtime_context, "get_spec", lambda: spec),
+                    mock.patch.object(torch.cuda, "is_available", lambda: True),
+                    mock.patch.object(torch.version, "hip", None),
+                    self.assertRaisesRegex(ValueError, f"MiniMax-M3 .*{what}"),
+                ):
+                    check_minimax_paged_supported(
+                        num_draft_tokens=kw.get("num_draft_tokens", 0)
+                    )
+        with (
+            mock.patch.object(runtime_context, "get_disagg", lambda: no_pd),
+            mock.patch.object(runtime_context, "get_spec", lambda: no_spec),
+            mock.patch.object(torch.cuda, "is_available", lambda: False),
+            self.assertRaisesRegex(ValueError, "other than CUDA"),
+        ):
+            check_minimax_paged_supported(num_draft_tokens=0)
+        with (
+            mock.patch.object(runtime_context, "get_disagg", lambda: no_pd),
+            mock.patch.object(runtime_context, "get_spec", lambda: no_spec),
+            mock.patch.object(torch.cuda, "is_available", lambda: True),
+            mock.patch.object(torch.version, "hip", None),
+        ):
+            check_minimax_paged_supported(num_draft_tokens=0)
+
+    def test_the_coordinator_class_follows_the_allocator(self):
+        allocator = object.__new__(HiPageM3TokenToKVPoolAllocator)
+        with mock.patch.dict(os.environ, {"SGLANG_HISPARSE_PAGED": "1"}):
+            self.assertIs(hc.hisparse_coordinator_cls(allocator), HiPageM3Coordinator)
+        with mock.patch.dict(os.environ, {"SGLANG_HISPARSE_PAGED": ""}):
+            self.assertIs(
+                hc.hisparse_coordinator_cls(allocator), hsc.HiSparseCoordinator
+            )
 
 
 if __name__ == "__main__":
