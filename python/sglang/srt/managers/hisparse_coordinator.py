@@ -49,6 +49,10 @@ else:
 
 from sglang.srt.configs.model_config import dsa_layer_skips_topk, is_deepseek_dsa
 from sglang.srt.environ import envs
+from sglang.srt.managers.hisparse_nvfp4 import (
+    HiSparseNvfp4HotPages,
+    check_nvfp4_hisparse_geometry,
+)
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -557,6 +561,8 @@ class HiSparseCoordinator:
     # replaces these and the hooks below.
     spec_swap_cls = HiSparseSpecSwapManager
     enable_resident = False
+    is_m31_hisparse = False  # (class default)
+    nvfp4_pages = None  # (class default) MiniMax-M3.1 page-granular hot buffers
 
     def __init__(
         self,
@@ -597,6 +603,10 @@ class HiSparseCoordinator:
         )
         self.is_m3_hisparse = isinstance(kvcache, MiniMaxSparseKVPool)
         self.mem_pool_device = self.token_to_kv_pool_allocator.get_hisparse_kvcache()
+        # MiniMax-M3.1's packed NVFP4 main K/V: page-granular hot buffers.
+        self.is_m31_hisparse = bool(
+            getattr(self.mem_pool_device, "is_hisparse_nvfp4_main", False)
+        )
         if self.is_dsv4_hisparse:
             page_size = self.mem_pool_device.page_size
             num_host_pages = (
@@ -621,7 +631,29 @@ class HiSparseCoordinator:
             assert isinstance(
                 self.token_to_kv_pool_allocator, HiSparseTokenToKVPoolAllocator
             )
-            if self.is_m3_hisparse:
+            if self.is_m31_hisparse:
+                from sglang.srt.mem_cache.pool_host.minimax_m3_nvfp4 import (
+                    HiSparseMiniMaxM3Nvfp4MainKVPoolHost,
+                )
+
+                check_nvfp4_hisparse_geometry(
+                    device_buffer_size=device_buffer_size,
+                    page_size=self.mem_pool_device.page_size,
+                    head_num=self.mem_pool_device.head_num,
+                    num_draft_tokens=num_draft_tokens,
+                )
+                self.mem_pool_host = HiSparseMiniMaxM3Nvfp4MainKVPoolHost(
+                    self.mem_pool_device.get_device_pool_infos()[0].buffer_info,
+                    host_to_device_ratio,
+                    self.mem_pool_device.page_size,
+                    device_capacity_tokens=self.mem_pool_device.size
+                    if self.mem_pool_device.host_capacity_tokens is None
+                    else self.mem_pool_device.host_capacity_tokens,
+                    start_layer=self.mem_pool_device.start_layer,
+                    end_layer=self.mem_pool_device.end_layer,
+                )
+                self.item_size_bytes = self.mem_pool_device.row_bytes
+            elif self.is_m3_hisparse:
                 assert self.mem_pool_device.head_num == 1, (
                     "MiniMax M3 HiSparse requires one KV head per TP rank, "
                     f"got {self.mem_pool_device.head_num}. Increase the "
@@ -767,6 +799,18 @@ class HiSparseCoordinator:
         # CPU flag: True means "skip backup on the next decode step" because
         # staging already backed up all prefill tokens.  Cleared after one step.
         self._skip_first_backup = [False] * max_num_req_slots
+
+        self.nvfp4_pages = (
+            HiSparseNvfp4HotPages(
+                layer_num=layer_num,
+                max_num_reqs=max_num_req_slots,
+                host_table_width=self.req_to_host_pool.shape[1],
+                device_buffer_size=self.device_buffer_size,
+                device=device,
+            )
+            if self.is_m31_hisparse
+            else None
+        )
 
         self._init_shared_index_prefetch(
             shared_index_layers=shared_index_layers,
@@ -960,6 +1004,10 @@ class HiSparseCoordinator:
           buffer.  In the staging path this is correct (prefill filled the buffer),
           but here the buffer is empty.
         """
+        if self.nvfp4_pages is not None:
+            raise NotImplementedError(
+                "MiniMax M3.1 HiSparse does not admit PD-transferred requests yet."
+            )
         self.alloc_device_buffer(req)
 
         host_len = self.host_token_len(req.kv.kv_allocated_len)
@@ -1055,6 +1103,36 @@ class HiSparseCoordinator:
         )
         self.spec_swap.allocate_scratch(req.kv.req_pool_idx)
         self.spec_swap.reset(req.kv.req_pool_idx)
+        if self.nvfp4_pages is not None:
+            self._nvfp4_bind_buffer(req.kv.req_pool_idx, alloc_size, allocated_len)
+
+    def _nvfp4_bind_buffer(
+        self, req_pool_idx: int, capacity: int, prefill_len: int
+    ) -> None:
+        """Give a staged MiniMax-M3.1 request its page view: hot slot j holds
+        prompt block j, and the reserved page holds the prompt's partial last
+        block when decode will keep writing into it."""
+        pages = self.nvfp4_pages
+        pages.bind(req_pool_idx, self.req_to_device_buffer[req_pool_idx], capacity)
+        pages.reset(req_pool_idx, resident_blocks=True)
+        block = pages.partial_block(prefill_len)
+        if block is None:
+            return
+        # Staging finished (the request is ready), so the host page is complete.
+        start = block * self.page_size
+        reserved = self.device_buffer_size
+        self.mem_pool_host.load_pages_all_layer(
+            torch.div(
+                self.req_to_host_pool[req_pool_idx, start : start + 1],
+                self.page_size,
+                rounding_mode="floor",
+            ),
+            torch.div(
+                self.req_to_device_buffer[req_pool_idx, reserved : reserved + 1],
+                self.page_size,
+                rounding_mode="floor",
+            ),
+        )
 
     def _buffered_prompt_limit(self) -> int:
         """The longest request that lives wholly in its hot buffer."""
@@ -1128,8 +1206,17 @@ class HiSparseCoordinator:
                         :, req_idx, current_cap:new_cap
                     ] = chunk
                     self.req_device_buffer_size[req_idx] = new_cap
+                    if self.nvfp4_pages is not None:
+                        self.nvfp4_pages.bind(
+                            req_idx, self.req_to_device_buffer[req_idx], new_cap
+                        )
 
-        reserved_positions = (seq_lens - 1).clamp(max=self.device_buffer_size)
+        if self.nvfp4_pages is not None:
+            # A long request writes into its reserved page, row pos % 128.
+            self.nvfp4_pages.refresh_host_pages(self.req_to_host_pool, req_pool_indices)
+            reserved_positions = self.nvfp4_pages.write_positions(seq_lens)
+        else:
+            reserved_positions = (seq_lens - 1).clamp(max=self.device_buffer_size)
         return self.req_to_device_buffer[req_pool_indices, reserved_positions]
 
     def request_lists(self) -> Dict[ListKind, ReqList]:
@@ -1294,6 +1381,9 @@ class HiSparseCoordinator:
         - Steps where `(seq_len - 1) % compress_ratio != 0`: no new compressed
           token was produced this step.
         """
+        if self.nvfp4_pages is not None:
+            self._nvfp4_backup_completed_pages(seq_lens_cpu, req_pool_indices_cpu)
+            return
         # Build the list of batch positions that need a host backup.
         # Skip the first decode step after staging (prefill already backed up),
         # and skip non-aligned steps that did not produce a new compressed token.
@@ -1375,6 +1465,76 @@ class HiSparseCoordinator:
                 device_locs.record_stream(self.decode_backup_stream)
         self._has_pending_backup = True
 
+    def _nvfp4_backup_completed_pages(
+        self, seq_lens_cpu: torch.Tensor, req_pool_indices_cpu: torch.Tensor
+    ) -> None:
+        """MiniMax-M3.1: copy each page the previous decode token completed to
+        host, every layer, before this step's forward reuses or evicts it."""
+        skip = []
+        for i in range(len(seq_lens_cpu)):
+            req_idx = int(req_pool_indices_cpu[i])
+            skip.append(self._skip_first_backup[req_idx])
+            self._skip_first_backup[req_idx] = False
+        plan = self.nvfp4_pages.plan_page_backups(
+            seq_lens_cpu, req_pool_indices_cpu, skip
+        )
+        if not plan:
+            return
+        page = self.page_size
+        host_firsts, device_firsts = [], []
+        for i, block, slot in plan:
+            req_idx = int(req_pool_indices_cpu[i])
+            host_locs = self.mem_pool_host.alloc_paged_token_slots(
+                self.req_to_host_pool,
+                self.req_to_host_pool_allocated_len,
+                req_idx,
+                block * page,
+                page,
+            )
+            host_firsts.append(host_locs[:1])
+            device_firsts.append(
+                self.req_to_device_buffer[req_idx, slot * page : slot * page + 1]
+            )
+        host_pages = torch.div(torch.cat(host_firsts), page, rounding_mode="floor")
+        device_pages = torch.div(torch.cat(device_firsts), page, rounding_mode="floor")
+
+        self.wait_for_pending_backup()
+        schedule_stream = device_module.current_stream()
+        with device_module.stream(self.decode_backup_stream):
+            self.decode_backup_stream.wait_stream(schedule_stream)
+            if self.decode_producer_stream is not None:
+                self.decode_backup_stream.wait_stream(self.decode_producer_stream)
+            self.mem_pool_host.backup_pages_all_layer(host_pages, device_pages)
+            self._backup_done_event.record()
+            for t in (host_pages, device_pages):
+                if t.is_cuda:
+                    t.record_stream(self.decode_backup_stream)
+        self._has_pending_backup = True
+
+    def swap_in_selected_nvfp4_pages(
+        self,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        top_k_blocks: torch.Tensor,
+        layer_id: int,
+    ):
+        """MiniMax-M3.1: make one layer's 16 selected blocks resident; return
+        ``(blocks, device pages, valid)``, each ``[batch, 16]``."""
+        assert self.nvfp4_pages is not None
+        host_layer = layer_id - self.mem_pool_device.start_layer
+        return self.nvfp4_pages.swap_in(
+            swap_in_fn=load_cache_to_device_buffer_mla,
+            top_k_blocks=top_k_blocks,
+            req_pool_indices=req_pool_indices,
+            seq_lens=seq_lens,
+            host_layer=host_layer,
+            host_rows=self.mem_pool_host.layer_rows(host_layer),
+            device_rows=self.mem_pool_device.rows[host_layer],
+            num_real_reqs=self.num_real_reqs,
+            block_size=self.swap_in_block_size,
+            skip_io=self.skip_io,
+        )
+
     def wait_for_pending_backup(self) -> None:
         if not self._has_pending_backup:
             return
@@ -1404,6 +1564,8 @@ class HiSparseCoordinator:
         self.req_to_host_pool_allocated_len[req.kv.req_pool_idx] = 0
         self._skip_first_backup[req.kv.req_pool_idx] = False
         self.spec_swap.free_unrotated_scratch(req.kv.req_pool_idx)
+        if self.nvfp4_pages is not None:
+            self.nvfp4_pages.release(req.kv.req_pool_idx)
         req.hisparse_staging = False
 
     def _wait_for_overlapped_batch(self, req: Req) -> None:
@@ -1478,6 +1640,8 @@ class HiSparseCoordinator:
         self.lru_slots[:, req.kv.req_pool_idx, :].copy_(self._lru_init)
         self.spec_swap.clear_scratch(req_pool_idx)
         self._skip_first_backup[req.kv.req_pool_idx] = False
+        if self.nvfp4_pages is not None:
+            self.nvfp4_pages.release(req_pool_idx)
 
     def _run_swap_in_kernel(
         self,

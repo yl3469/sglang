@@ -23,6 +23,7 @@ from sglang.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
     get_allocator_from_storage,
 )
+from sglang.srt.mem_cache.pool_host.hisparse import HiSparseHostPoolMixin
 from sglang.srt.utils import is_cuda, is_hip
 
 _is_cuda = is_cuda()
@@ -526,3 +527,94 @@ class MiniMaxM3Nvfp4MainKVPoolHost(MiniMaxM3Nvfp4IndexKPoolHost):
 
     def get_ksize_per_token(self):
         return self.get_size_per_token() // 2
+
+
+class HiSparseMiniMaxM3Nvfp4MainKVPoolHost(
+    HiSparseHostPoolMixin, MiniMaxM3Nvfp4MainKVPoolHost
+):
+    """HiSparse host pool of the MSA-v1 main K/V page rows (layer first).
+
+    HiSparse moves whole page rows of this layout (``hisparse_nvfp4_pages``): a
+    row of one layer is a contiguous copy on both sides, and a token-slot list is
+    accepted when it covers aligned pages in order, a partial last page included.
+    """
+
+    def __init__(
+        self,
+        buffer_info: PageRowBufferInfo,
+        host_to_device_ratio: float,
+        page_size: int,
+        *,
+        device_capacity_tokens: int,
+        start_layer: int,
+        end_layer: int,
+        pin_memory: bool = True,
+    ):
+        super().__init__(
+            buffer_info,
+            host_to_device_ratio,
+            0,
+            page_size,
+            "layer_first",
+            pin_memory=pin_memory,
+            device_capacity_tokens=device_capacity_tokens,
+            start_layer=start_layer,
+            end_layer=end_layer,
+            pool_label="hisparse_kv",
+        )
+
+    def layer_rows(self, host_layer: int) -> torch.Tensor:
+        """``[page_num, row_bytes]`` host rows of one layer: the swap-in source."""
+        return self.kv_buffer[host_layer]
+
+    def _token_pages(self, host_indices, device_indices):
+        from sglang.srt.mem_cache.hisparse_nvfp4_pages import token_slots_to_pages
+
+        if host_indices.numel() != device_indices.numel():
+            raise ValueError("HiSparse NVFP4 transfers need equal index lists.")
+        host_pages = token_slots_to_pages(
+            host_indices, self.page_size, capacity=self.size
+        )
+        device_pages = token_slots_to_pages(
+            device_indices, self.page_size, capacity=self.device_slots
+        )
+        return host_pages, device_pages
+
+    def backup_pages_all_layer(self, host_pages, device_pages) -> None:
+        """Copy device pages to host pages, every layer."""
+        self.backup_from_device_all_layer_physical(
+            None, host_pages, device_pages, "kernel"
+        )
+
+    def load_pages_all_layer(self, host_pages, device_pages) -> None:
+        """Copy host pages to device pages, every layer."""
+        for layer in range(self.layer_num):
+            self._copy_layer_pages(layer, host_pages, device_pages, "kernel", load=True)
+
+    def backup_from_device_all_layer(
+        self, device_pool, host_indices, device_indices, io_backend
+    ):
+        if io_backend != "kernel":
+            raise ValueError("MiniMax M3.1 HiSparse transfers use the kernel backend.")
+        self.backup_pages_all_layer(*self._token_pages(host_indices, device_indices))
+
+    def load_to_device_per_layer(
+        self,
+        device_pool,
+        host_indices,
+        device_indices,
+        layer_id,
+        io_backend,
+        *,
+        is_draft=False,
+    ):
+        if io_backend != "kernel" or is_draft:
+            raise ValueError("MiniMax M3.1 HiSparse transfers use the kernel backend.")
+        host_pages, device_pages = self._token_pages(host_indices, device_indices)
+        self._copy_layer_pages(
+            layer_id - device_pool.start_layer,
+            host_pages,
+            device_pages,
+            io_backend,
+            load=True,
+        )
