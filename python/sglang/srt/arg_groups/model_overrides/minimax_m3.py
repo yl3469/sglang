@@ -38,6 +38,35 @@ def _resolve_quant_method(hf_config: Any) -> str | None:
     return "minimax_m3_nvfp4"
 
 
+def validate_nvfp4_hisparse(cfg: Any) -> None:
+    """Stock HiSparse on M3.1's packed NVFP4 KV pool runs plain decode on the
+    NVIDIA MSA-v1 stack only; refuse the combinations its page-granular hot
+    buffer does not cover yet."""
+    if not getattr(cfg, "enable_hisparse", False):
+        return
+    if get_platform().is_hip:
+        raise ValueError(
+            "M3.1 NVFP4 --enable-hisparse is not supported on ROCm: the gfx950 "
+            "sparse backend does not read HiSparse device pages."
+        )
+    if cfg.speculative_algorithm not in (None, "NONE"):
+        raise ValueError(
+            "M3.1 NVFP4 --enable-hisparse does not support speculative decoding "
+            f"({cfg.speculative_algorithm}) yet: verify writes up to 8 draft "
+            "tokens that can cross a page, while the page-granular hot buffer "
+            "holds one newest page and has no rollback."
+        )
+    if getattr(cfg, "disaggregation_mode", "null") != "null":
+        raise ValueError(
+            "M3.1 NVFP4 --enable-hisparse does not support PD disaggregation yet."
+        )
+    if getattr(cfg, "enable_nvidia_megakernel", False):
+        raise ValueError(
+            "M3.1 NVFP4 --enable-hisparse does not support --enable-nvidia-megakernel: "
+            "the MonoKernel reads the logical page table."
+        )
+
+
 @_register_for(
     "MiniMaxM3SparseForCausalLM",
     "MiniMaxM3SparseForConditionalGeneration",
@@ -61,6 +90,12 @@ def _minimax_m3_overrides(server_args: Any, hf_config: Any) -> dict:
     if quant_resolved == "minimax_m3_nvfp4":
         if cfg.speculative_algorithm not in (None, "DSPARK", "DFLASH"):
             raise ValueError("M3.1 NVFP4 only supports DSPARK or DFLASH speculation")
+        from sglang.srt.configs.model_config import uses_minimax_m3_packed_nvfp4_kv
+
+        if uses_minimax_m3_packed_nvfp4_kv(
+            quant_resolved, speculative_algorithm=cfg.speculative_algorithm
+        ):
+            validate_nvfp4_hisparse(cfg)
         if get_platform().is_hip:
             _hip.validate_nvfp4(cfg)
         if cfg.speculative_algorithm in ("DSPARK", "DFLASH"):
