@@ -355,6 +355,9 @@ class HiSparseTokenToKVPoolAllocator(HiSparseAllocatorBase):
 
 
 class DeepSeekV4HiSparseTokenToKVPoolAllocator(HiSparseAllocatorBase):
+    # Speculative decoding: the swap scratch a request takes with its request slot.
+    _spec_scratch_rows = 0  # (class default) in ratio-4 rows
+
     @property
     def has_window_pool(self) -> bool:
         # Wraps an SWA allocator and exposes its full interface.
@@ -473,6 +476,26 @@ class DeepSeekV4HiSparseTokenToKVPoolAllocator(HiSparseAllocatorBase):
             self.logical_attn_allocator.full_available_size(),
             self.hisparse_attn_allocator.available_size() * self.compress_ratio,
         )
+
+    def configure_spec_scratch(self, capacity_rows: int) -> None:
+        """Speculative decoding: each request takes capacity_rows ratio-4 rows of
+        swap scratch (whole pages) with its request slot (allocate_spec_scratch);
+        admission charges them."""
+        if capacity_rows < 0 or capacity_rows % self.hisparse_page_size:
+            raise ValueError(
+                "HiSparse spec scratch must be a non-negative multiple of the "
+                f"ratio-4 page ({self.hisparse_page_size} rows), got {capacity_rows}."
+            )
+        self._spec_scratch_rows = capacity_rows
+
+    def request_slot_reserve(
+        self, *, has_req_pool_slot: bool, prefill_tokens: int = 0
+    ) -> int:
+        """What a request takes besides its prefill, charged now, in tokens: its
+        speculative scratch. Once it has its request slot, nothing more."""
+        if has_req_pool_slot:
+            return 0
+        return self._spec_scratch_rows * self.compress_ratio
 
     def swa_available_size(self):
         return self.logical_attn_allocator.swa_available_size()

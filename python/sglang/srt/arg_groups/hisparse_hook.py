@@ -24,6 +24,8 @@ HISPARSE_XPU_DSA_BACKENDS_BY_DTYPE = {"bfloat16": {"intel_xpu"}}
 HISPARSE_KV_CACHE_DTYPES = ("bfloat16", "fp8_e4m3")
 
 HISPARSE_VALIDATED_SPEC_ALGORITHMS = ("EAGLE", "EAGLE3", "UNO", "DFLASH")
+# DeepSeek-V4: MTP with its NextN layer (EAGLE; NEXTN is its alias).
+HISPARSE_V4_VALIDATED_SPEC_ALGORITHMS = ("EAGLE", "NEXTN")
 
 
 def _hisparse_default_backend(kv_cache_dtype: str) -> str:
@@ -111,6 +113,36 @@ def validate_hisparse_feature_combos(server_args: ServerArgs) -> None:
         )
 
 
+def validate_hisparse_v4_spec(server_args: ServerArgs, algorithm: str) -> None:
+    """DeepSeek-V4: what HiSparse speculative decoding covers. The coordinator
+    refuses the same at startup (check_dsv4_spec_supported)."""
+    from sglang.srt.speculative.ragged_verify import ragged_verify_compact_enabled
+
+    cfg = resolving_view(server_args)
+    if algorithm not in HISPARSE_V4_VALIDATED_SPEC_ALGORITHMS:
+        raise ValueError(
+            "--enable-hisparse on DeepSeek-V4 supports speculative decoding with "
+            "EAGLE (MTP with the model's NextN layer) only, not "
+            f"{algorithm!r}: UNO, DFLASH, DSPARK and EAGLE3 do not bind the "
+            "ratio-4 rows a verify round writes."
+        )
+    if cfg.disaggregation_mode not in (None, "null"):
+        raise ValueError(
+            "--enable-hisparse with speculative decoding on DeepSeek-V4 does not "
+            "support PD disaggregation yet."
+        )
+    if get_platform().is_hip or get_platform().is_xpu:
+        raise ValueError(
+            "--enable-hisparse with speculative decoding on DeepSeek-V4 needs CUDA."
+        )
+    if ragged_verify_compact_enabled():
+        raise ValueError(
+            "--enable-hisparse with speculative decoding on DeepSeek-V4 does not "
+            "support SGLANG_RAGGED_VERIFY_MODE=compact: the swap takes "
+            "--speculative-num-draft-tokens verify rows per request."
+        )
+
+
 def validate_hisparse(server_args: ServerArgs) -> None:
     """Validate --enable-hisparse constraints (model class, radix cache, DSA backend)."""
 
@@ -160,6 +192,8 @@ def validate_hisparse(server_args: ServerArgs) -> None:
                 "HiSparse speculative decoding uses statically sized swap "
                 "state; --speculative-adaptive is not supported."
             )
+        if is_v4_hisparse:
+            validate_hisparse_v4_spec(server_args, algorithm.upper())
 
     # DSv4 hisparse handles its own dtype/backend pairing elsewhere; the dtype-
     # aware checks below only apply to the DSA hisparse path.

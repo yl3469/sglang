@@ -45,6 +45,7 @@ else:
         load_cache_to_device_buffer_spec_mla,
         SPEC_SWAP_MAX_OCCURRENCES,
         SPEC_SWAP_MAX_STEPS,
+        SPEC_SWAP_MIN_TOP_K,
     )
 
 from sglang.srt.configs.model_config import dsa_layer_skips_topk, is_deepseek_dsa
@@ -157,13 +158,45 @@ def _build_prefetch_groups(
     return groups, slot
 
 
+def check_dsv4_spec_supported() -> None:
+    """Reject what HiSparse speculative decoding on DeepSeek-V4 does not cover."""
+    from sglang.srt.runtime_context import get_disagg, get_spec
+    from sglang.srt.speculative.ragged_verify import ragged_verify_compact_enabled
+
+    algorithm = str(get_spec().speculative_algorithm or "EAGLE").upper()
+    what = None
+    if algorithm not in ("EAGLE", "NEXTN"):
+        what = (
+            f"--speculative-algorithm {algorithm} (EAGLE, MTP with the model's "
+            "NextN layer, is the one covered)"
+        )
+    elif _is_hip or _is_xpu:
+        what = "a platform other than CUDA (the swap kernel's V4 row layout)"
+    elif get_disagg().disaggregation_mode not in (None, "null"):
+        what = "PD disaggregation"
+    elif ragged_verify_compact_enabled():
+        what = (
+            "SGLANG_RAGGED_VERIFY_MODE=compact (verify rows must be "
+            "num_draft_tokens per request)"
+        )
+    if what is not None:
+        raise ValueError(
+            "HiSparse speculative decoding on DeepSeek-V4 is not supported with "
+            f"{what} yet."
+        )
+
+
 class HiSparseSpecSwapManager:
-    """Own HiSparse speculative-swap state and request lifecycle."""
+    """Own HiSparse speculative-swap state and request lifecycle.
+
+    On DeepSeek-V4 the swap works on compressed ratio-4 rows: a row closes at every
+    fourth token, so a verify round binds, commits and drops rows, not tokens."""
 
     HASH_MULTIPLIER = 2654435761
     MIN_SCRATCH_CAPACITY = 1024
     NUM_METADATA_VALUES_PER_OCCURRENCE = 5
     NUM_COUNTERS_PER_REQUEST = 4
+    is_dsv4 = False  # (class default) rows of DeepSeek-V4's ratio-4 pool, not tokens
 
     def __init__(
         self,
@@ -191,12 +224,19 @@ class HiSparseSpecSwapManager:
 
         if _is_xpu:
             raise ValueError("HiSparse speculative swap is unsupported on XPU.")
-        if coordinator.is_dsv4_hisparse:
-            raise ValueError("HiSparse spec swap currently supports DSA caches only.")
-        if not 2 <= num_draft_tokens <= SPEC_SWAP_MAX_STEPS or coordinator.top_k < 1024:
+        # A bool; SGLang's unit tests pass MagicMocks.
+        self.is_dsv4 = coordinator.is_dsv4_hisparse is True
+        if self.is_dsv4:
+            check_dsv4_spec_supported()
+        # DeepSeek-V4-Flash selects 512 rows; DSA keeps the bound it was validated at.
+        min_top_k = SPEC_SWAP_MIN_TOP_K if self.is_dsv4 else 1024
+        if (
+            not 2 <= num_draft_tokens <= SPEC_SWAP_MAX_STEPS
+            or coordinator.top_k < min_top_k
+        ):
             raise ValueError(
                 f"HiSparse spec swap requires 2-{SPEC_SWAP_MAX_STEPS} draft tokens "
-                "and top_k >= 1024."
+                f"and top_k >= {min_top_k}."
             )
         workspace_capacity = num_draft_tokens * coordinator.top_k
         if workspace_capacity > SPEC_SWAP_MAX_OCCURRENCES:
@@ -356,20 +396,12 @@ class HiSparseSpecSwapManager:
                 f"got {verify_cache_locs.numel()}."
             )
 
-        # CPU-side logical reservations cover verify even when overlap lags seq_lens.
-        for req in batch.reqs:
-            req_pool_idx = req.kv.req_pool_idx
-            allocated_len = int(
-                coordinator.req_to_host_pool_allocated_len[req_pool_idx]
+        self._reserve_verify_host_slots(batch.reqs)
+        if self.is_dsv4:
+            self._prepare_verify_dsv4(
+                req_pool_indices, start_positions, verify_cache_locs
             )
-            if req.kv.kv_allocated_len > allocated_len:
-                coordinator.mem_pool_host.alloc_paged_token_slots(
-                    coordinator.req_to_host_pool,
-                    coordinator.req_to_host_pool_allocated_len,
-                    req_pool_idx,
-                    allocated_len,
-                    req.kv.kv_allocated_len - allocated_len,
-                )
+            return
 
         extra_start = coordinator.device_buffer_size + 1
         row_indices = torch.repeat_interleave(req_pool_indices, self.num_draft_tokens)
@@ -397,6 +429,68 @@ class HiSparseSpecSwapManager:
             verify_cache_locs
         ] = device_locs
 
+    def _reserve_verify_host_slots(self, reqs) -> None:
+        """CPU-side logical reservations cover verify even when overlap lags
+        seq_lens. Host slots are rows: on DeepSeek-V4 those the allocated tokens
+        complete (kv_allocated_len // 4), not one per token."""
+        coordinator = self._coordinator
+        for req in reqs:
+            req_pool_idx = req.kv.req_pool_idx
+            allocated_len = int(
+                coordinator.req_to_host_pool_allocated_len[req_pool_idx]
+            )
+            host_len = (
+                req.kv.kv_allocated_len // coordinator.compress_ratio
+                if self.is_dsv4
+                else req.kv.kv_allocated_len
+            )
+            if host_len > allocated_len:
+                coordinator.mem_pool_host.alloc_paged_token_slots(
+                    coordinator.req_to_host_pool,
+                    coordinator.req_to_host_pool_allocated_len,
+                    req_pool_idx,
+                    allocated_len,
+                    host_len - allocated_len,
+                )
+
+    def _prepare_verify_dsv4(
+        self,
+        req_pool_indices: torch.Tensor,
+        start_positions: torch.Tensor,
+        verify_cache_locs: torch.Tensor,
+    ) -> None:
+        """DeepSeek-V4: bind the ratio-4 rows this verify round closes to the extra
+        page. Step j (token start + j) closes row (start + j + 1) // 4 - 1 when
+        start + j + 1 is a multiple of 4; its write location is its token's
+        location // 4 (the compressor's c4_out_loc). It goes to the extra page's
+        column dbs + 1 + j; column dbs keeps the newest committed row. A step that
+        closes no row marks its column empty (-1), so no row of an earlier round is
+        found there. Fixed width, no host sync."""
+        coordinator = self._coordinator
+        r = coordinator.compress_ratio
+        n = self.num_draft_tokens
+        dbs = coordinator.device_buffer_size
+        steps = torch.arange(n, dtype=torch.int64, device=req_pool_indices.device)
+        rows = req_pool_indices.to(torch.int64)[:, None]
+        ends = start_positions.to(torch.int64)[:, None] + steps + 1
+        closes = ends % r == 0
+        columns = (dbs + 1 + steps).expand_as(ends)
+        device_locs = coordinator.req_to_device_buffer[rows, columns]
+        coordinator.req_device_buffer_tokens[:, rows, columns] = torch.where(
+            closes, ends // r - 1, -1
+        ).to(torch.int32)[None]
+        coordinator.req_device_buffer_token_locs[:, rows, columns] = device_locs.to(
+            torch.int32
+        )[None]
+        # A step that closes no row writes entry 0 with 0 (its c4_out_loc is the
+        # sink row 0); the map's trailing -1 is never written.
+        row_locs = torch.where(
+            closes, verify_cache_locs.to(torch.int64).view(-1, n) // r, 0
+        )
+        coordinator.token_to_kv_pool_allocator.full_to_hisparse_device_index_mapping[
+            row_locs
+        ] = torch.where(closes, device_locs, 0)
+
     def _backup_device_locs_to_host(
         self, host_locs: torch.Tensor, device_locs: torch.Tensor
     ) -> None:
@@ -412,12 +506,19 @@ class HiSparseSpecSwapManager:
                 coordinator.decode_backup_stream.wait_stream(
                     coordinator.decode_producer_stream
                 )
-            coordinator.mem_pool_host.backup_from_device_all_layer(
-                coordinator.mem_pool_device,
-                host_locs,
-                device_locs,
-                io_backend="kernel",
-            )
+            if self.is_dsv4:
+                # Row by row (a negative host slot is skipped): a multiple of the
+                # page size must not be mistaken for whole pages.
+                coordinator.mem_pool_host.backup_tokens_from_device_all_layer(
+                    host_locs, device_locs
+                )
+            else:
+                coordinator.mem_pool_host.backup_from_device_all_layer(
+                    coordinator.mem_pool_device,
+                    host_locs,
+                    device_locs,
+                    io_backend="kernel",
+                )
             if host_locs.is_cuda:
                 host_locs.record_stream(coordinator.decode_backup_stream)
             if device_locs.is_cuda:
@@ -441,6 +542,15 @@ class HiSparseSpecSwapManager:
         batch_size = req_pool_indices.numel()
         if batch_size == 0 or verify_cache_locs.numel() % batch_size != 0:
             raise ValueError("HiSparse verify cache locations are not request-aligned.")
+
+        if self.is_dsv4:
+            self._commit_dsv4(
+                req_pool_indices.view(-1),
+                batch.seq_lens,
+                accept_indices,
+                verify_cache_locs,
+            )
+            return
 
         valid = accept_indices >= 0
         counts = valid.sum(dim=1)
@@ -508,6 +618,91 @@ class HiSparseSpecSwapManager:
         for req in batch.reqs:
             coordinator._skip_first_backup[req.kv.req_pool_idx] = True
 
+    def _commit_dsv4(
+        self,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        accept_indices: torch.Tensor,
+        verify_cache_locs: torch.Tensor,
+    ) -> None:
+        """DeepSeek-V4: keep the ratio-4 rows closed by accepted steps, drop the
+        others. An accepted row goes to host, and to its hot-buffer column while
+        the request is short (row < dbs); of a longer request only the newest
+        accepted row stays on device, in column dbs (the decode convention). Rows
+        of rejected steps are never copied, backed up or mapped. A round that
+        closes no accepted row keeps column dbs as it is. Fixed width, no host
+        sync: the device copy and the backup skip masked (-1) entries."""
+        coordinator = self._coordinator
+        r = coordinator.compress_ratio
+        dbs = coordinator.device_buffer_size
+        bs, n = accept_indices.shape
+        if n != self.num_draft_tokens or verify_cache_locs.numel() != bs * n:
+            raise ValueError(
+                "HiSparse DeepSeek-V4 commit needs one accept index per verify "
+                f"token: {tuple(accept_indices.shape)} for "
+                f"{verify_cache_locs.numel()} verify tokens."
+            )
+        device = accept_indices.device
+        steps = torch.arange(n, dtype=torch.int64, device=device)
+        rows = req_pool_indices.to(torch.int64)[:, None]
+        positions = seq_lens.to(torch.int64)[:, None] + steps
+        ends = positions + 1
+        closes = ends % r == 0
+        row_positions = ends // r - 1
+        accept_rows = (accept_indices >= 0) & closes
+        newest = torch.where(accept_rows, steps, -1).amax(dim=1, keepdim=True)
+        cache_mask = accept_rows & ((row_positions < dbs) | (steps == newest))
+        # A step whose row is not kept rewrites its own extra column unchanged:
+        # every column of a request is written once (no duplicate scatter index).
+        extra_columns = (dbs + 1 + steps).expand_as(ends)
+        cache_columns = torch.where(
+            cache_mask, row_positions.clamp(min=0, max=dbs), extra_columns
+        )
+        source_locs = coordinator.req_to_device_buffer[rows, extra_columns]
+        cache_locs = coordinator.req_to_device_buffer[rows, cache_columns]
+        masked = torch.full_like(source_locs, -1)
+        coordinator.mem_pool_device.transfer_values_on_device(
+            dst_indices=torch.where(cache_mask, cache_locs, masked).flatten(),
+            src_indices=source_locs.flatten(),
+        )
+        # Every accepted row to host; a kept one from where it now lives.
+        host_locs = torch.where(
+            accept_rows,
+            coordinator.req_to_host_pool[rows, row_positions.clamp(min=0)],
+            masked,
+        )
+        self._backup_device_locs_to_host(
+            host_locs.flatten(),
+            torch.where(cache_mask, cache_locs, source_locs).flatten(),
+        )
+
+        mapping = (
+            coordinator.token_to_kv_pool_allocator.full_to_hisparse_device_index_mapping
+        )
+        verify_row_locs = torch.where(
+            closes, verify_cache_locs.to(torch.int64).view(bs, n) // r, 0
+        )
+        # Clear every row this round bound, then map the kept rows (in that order).
+        mapping.index_fill_(0, verify_row_locs.flatten(), 0)
+        width = coordinator.req_to_token_pool.req_to_token.shape[1]
+        canonical_row_locs = (
+            coordinator.req_to_token_pool.req_to_token[
+                rows, positions.clamp(max=width - 1)
+            ].to(torch.int64)
+            // r
+        )
+        mapping[torch.where(accept_rows, canonical_row_locs, 0)] = torch.where(
+            cache_mask, cache_locs, 0
+        )
+        tokens = coordinator.req_device_buffer_tokens
+        tokens[:, rows, cache_columns] = torch.where(
+            cache_mask, row_positions.to(torch.int32), tokens[:, rows, cache_columns]
+        )
+        token_locs = coordinator.req_device_buffer_token_locs
+        token_locs[:, rows, cache_columns] = torch.where(
+            cache_mask, cache_locs.to(torch.int32), token_locs[:, rows, cache_columns]
+        )
+
     def swap_in(
         self,
         req_pool_indices: torch.Tensor,
@@ -541,6 +736,8 @@ class HiSparseSpecSwapManager:
             state=self.states[layer_id],
             num_real_reqs=coordinator.num_real_reqs,
             **plan,
+            # DeepSeek-V4: page-padded ratio-4 rows on both sides.
+            **({"is_dsv4_layout": True} if self.is_dsv4 else {}),
         )
         return top_k_indices
 
@@ -740,6 +937,11 @@ class HiSparseCoordinator:
                 self.spec_swap.scratch_capacity,
                 device_buffer_size=self.padded_buffer_size,
             )
+        elif self.is_dsv4_hisparse:
+            # Admission charges a request's speculative scratch rows.
+            self.token_to_kv_pool_allocator.configure_spec_scratch(
+                self.spec_swap.scratch_capacity
+            )
         self._device_buffer_arange_i32 = torch.arange(
             self.device_buffer_size, dtype=torch.int32, device=device
         )
@@ -756,8 +958,13 @@ class HiSparseCoordinator:
             dtype=torch.int32,
             device=device,
         )
+        # DeepSeek-V4's indexer writes its raw top-k here, one row per query: under
+        # speculative decoding a verify forward has num_draft_tokens per request.
+        raw_indices_rows = max_num_req_slots * (
+            max(1, num_draft_tokens) if self.is_dsv4_hisparse else 1
+        )
         self.raw_indices_buffer = torch.full(
-            (max_num_req_slots, self.top_k), -1, dtype=torch.int32, device=device
+            (raw_indices_rows, self.top_k), -1, dtype=torch.int32, device=device
         )
         # Scalar tensor: number of real (non-padded) requests in the batch.
         # Updated before each graph replay so padded blocks early-return.
@@ -1045,6 +1252,12 @@ class HiSparseCoordinator:
         self.req_device_buffer_token_locs[:, req.kv.req_pool_idx, :alloc_size] = (
             buffer_indices[:alloc_size]
         )
+        if self.spec_swap.is_dsv4 and compressed_len > self.device_buffer_size:
+            # The newest prefill row sits in column dbs (the allocator put it
+            # there); the speculative swap finds it by its row position.
+            self.req_device_buffer_tokens[
+                :, req.kv.req_pool_idx, self.device_buffer_size
+            ] = compressed_len - 1
         self.spec_swap.allocate_scratch(req.kv.req_pool_idx)
         self.spec_swap.reset(req.kv.req_pool_idx)
 

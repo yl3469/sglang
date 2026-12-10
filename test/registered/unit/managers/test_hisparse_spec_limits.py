@@ -7,19 +7,21 @@ from unittest.mock import MagicMock
 import torch
 
 from sglang.srt.managers.hisparse_coordinator import HiSparseSpecSwapManager
+from sglang.srt.runtime_context import publish, reset_context
+from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
-def _coordinator(*, top_k: int, device_buffer_size: int):
+def _coordinator(*, top_k: int, device_buffer_size: int, is_dsv4: bool = False):
     return MagicMock(
         token_to_kv_pool_allocator=SimpleNamespace(),
         mem_pool_device=SimpleNamespace(layer_num=2),
         req_to_token_pool=SimpleNamespace(req_to_token=torch.empty((3, 16))),
         device="cpu",
-        is_dsv4_hisparse=False,
+        is_dsv4_hisparse=is_dsv4,
         top_k=top_k,
         device_buffer_size=device_buffer_size,
     )
@@ -42,6 +44,26 @@ class TestHiSparseSpecLimits(CustomTestCase):
                 self.assertEqual(spec_swap.miss_plan_capacity, 8 * 2048)
                 self.assertEqual(spec_swap.top_k_device_locs.shape, (3, 8, 2048))
                 self.assertEqual(spec_swap.req_to_scratch.shape, (2, 3, scratch))
+
+    def test_deepseek_v4_flash_top_k_512_at_two_to_eight_steps(self):
+        """DeepSeek-V4-Flash selects 512 ratio-4 rows and keeps a 1024-row hot
+        buffer: every MTP length the kernel takes (2-8 verify positions) fits the
+        workspace, and hot buffer plus scratch hold a round of distinct rows. The
+        scratch is whole 64-row pages."""
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+        for steps in range(2, 9):
+            with self.subTest(steps=steps):
+                spec_swap = HiSparseSpecSwapManager(
+                    _coordinator(top_k=512, device_buffer_size=1024, is_dsv4=True),
+                    num_draft_tokens=steps,
+                )
+                self.assertTrue(spec_swap.is_dsv4)
+                self.assertLessEqual(steps * 512, 16384)
+                self.assertGreaterEqual(1024 + spec_swap.scratch_capacity, steps * 512)
+                self.assertEqual(spec_swap.scratch_capacity % 64, 0)
+                self.assertEqual(spec_swap.top_k_device_locs.shape, (3, steps, 512))
 
     def test_more_than_the_kernel_takes_is_refused(self):
         with self.assertRaisesRegex(ValueError, "draft tokens"):

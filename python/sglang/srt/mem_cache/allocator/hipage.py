@@ -707,30 +707,37 @@ class HiPageDSV4TokenToKVPoolAllocator(
     def request_slot_reserve(
         self, *, has_req_pool_slot: bool, prefill_tokens: int = 0
     ) -> int:
-        """A prompt that stays buffered gets its whole hot buffer when its staging
-        completes; the rows its prefill pages do not cover are charged now, in
-        tokens. A longer prompt keeps its prefill pages (resident)."""
+        """Besides the speculative scratch: a prompt that stays buffered gets its
+        whole hot buffer when its staging completes; the rows its prefill pages do
+        not cover are charged now, in tokens. A longer prompt keeps its prefill
+        pages (resident)."""
+        scratch = super().request_slot_reserve(
+            has_req_pool_slot=has_req_pool_slot, prefill_tokens=prefill_tokens
+        )
+        if has_req_pool_slot:
+            return scratch
+        return scratch + self._buffer_extra_rows(prefill_tokens) * self.compress_ratio
+
+    def _buffer_extra_rows(self, prefill_tokens: int) -> int:
+        """The device rows the hot buffer of a prompt that stays buffered adds to
+        its prefill pages."""
         buffer_rows, padded_rows = self._paged_buffer_rows
-        if self._reclaimer is None or has_req_pool_slot or not padded_rows:
+        if self._reclaimer is None or not padded_rows:
             return 0
         prefill_rows = prefill_tokens // self.compress_ratio
         if prefill_rows > buffer_rows:
             return 0
         P = self.hisparse_page_size
         paged_prefill = -(-prefill_rows // P) * P
-        return max(padded_rows - paged_prefill, 0) * self.compress_ratio
+        return max(padded_rows - paged_prefill, 0)
 
     def alloc_buffer_extra(self, prefill_tokens: int):
         """The device rows the hot buffer of a prompt that stays buffered adds to
-        its prefill pages (`request_slot_reserve`'s charge), taken with its request
-        slot: requests admitted before its staging completes cannot take them.
-        Empty when it needs none, None when they do not fit."""
-        need = (
-            self.request_slot_reserve(
-                has_req_pool_slot=False, prefill_tokens=prefill_tokens
-            )
-            // self.compress_ratio
-        )
+        its prefill pages (`request_slot_reserve`'s buffer charge), taken with its
+        request slot: requests admitted before its staging completes cannot take
+        them. Empty when it needs none, None when they do not fit. The speculative
+        scratch is not part of it: allocate_spec_scratch takes it with the slot."""
+        need = self._buffer_extra_rows(prefill_tokens)
         if need == 0:
             return torch.empty(0, dtype=torch.int64, device=self.device)
         dev = self.hisparse_attn_allocator

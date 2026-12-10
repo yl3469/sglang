@@ -167,9 +167,11 @@ class HiPageSpecSwapManager(HiSparseSpecSwapManager):
         ):
             self._coordinator.hs_spec_reclaims[0] += 1
             self._coordinator.reclaim_device(self.scratch_capacity)
-        if isinstance(
-            getattr(self._coordinator, "hs_el", None), dict
-        ):  # scratch below the band (a dict; tests pass MagicMocks)
+        hs_el = getattr(self._coordinator, "hs_el", None)
+        if (
+            isinstance(hs_el, dict) and hs_el.get("ik") is not None
+        ):  # scratch below the band (a dict; tests pass MagicMocks). A range that
+            # lends no band (DeepSeek-V4) takes it from the device pool's free pages.
             scratch_locs = allocator._hs_el_alloc_below_or_evict(self.scratch_capacity)
         else:
             scratch_locs = allocator.hisparse_attn_allocator.alloc(
@@ -288,20 +290,12 @@ class HiPageSpecSwapManager(HiSparseSpecSwapManager):
                 ),
                 must=True,
             )
-        # CPU-side logical reservations cover verify even when overlap lags seq_lens.
-        for req in reqs:
-            req_pool_idx = req.kv.req_pool_idx
-            allocated_len = int(
-                coordinator.req_to_host_pool_allocated_len[req_pool_idx]
+        self._reserve_verify_host_slots(reqs)
+        if self.is_dsv4:  # the buffered requests' ratio-4 rows
+            self._prepare_verify_dsv4(
+                req_pool_indices, start_positions, verify_cache_locs
             )
-            if req.kv.kv_allocated_len > allocated_len:
-                coordinator.mem_pool_host.alloc_paged_token_slots(
-                    coordinator.req_to_host_pool,
-                    coordinator.req_to_host_pool_allocated_len,
-                    req_pool_idx,
-                    allocated_len,
-                    req.kv.kv_allocated_len - allocated_len,
-                )
+            return
 
         extra_start = coordinator.device_buffer_size + 1
         row_indices = torch.repeat_interleave(req_pool_indices, self.num_draft_tokens)
@@ -367,6 +361,15 @@ class HiPageSpecSwapManager(HiSparseSpecSwapManager):
                 verify_cache_locs = all_verify_locs.reshape(batch_size, -1)[
                     row_ids
                 ].reshape(-1)
+
+        if self.is_dsv4:  # the buffered requests' ratio-4 rows
+            self._commit_dsv4(
+                req_pool_indices.view(-1),
+                seq_lens,
+                accept_indices,
+                verify_cache_locs,
+            )
+            return
 
         valid = accept_indices >= 0
         counts = valid.sum(dim=1)

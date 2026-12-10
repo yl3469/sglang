@@ -933,13 +933,19 @@ class C4IndexerBackendMixin:
         hisparse_decode = (
             hisparse_coordinator is not None and forward_batch.forward_mode.is_decode()
         )
+        # Speculative verify: every query row's selection is swapped in by the
+        # coordinator's speculative swap, all steps of a request at once.
+        hisparse_verify = (
+            hisparse_coordinator is not None
+            and forward_batch.forward_mode.is_target_verify()
+        )
 
         raw_indices = None
         if core_metadata.c4_sparse_raw_indices is not None:
             raw_indices = core_metadata.c4_sparse_raw_indices
         elif capture_enabled:
             raw_indices = torch.empty_like(c4_sparse_page_indices)
-        elif hisparse_decode:
+        elif hisparse_decode or hisparse_verify:
             raw_indices = hisparse_coordinator.raw_indices_buffer[
                 : c4_sparse_page_indices.size(0)
             ]
@@ -1159,6 +1165,26 @@ class C4IndexerBackendMixin:
                         layer_id=compress_layer_id,
                     )
                 )
+            elif hisparse_verify:
+                compress_layer_id = token_to_kv_pool.layer_mapping[
+                    c4_indexer.layer_id
+                ].compress_layer_id
+                # Row positions of every query row, grouped [request, step, top-k];
+                # the compressed lengths are per query row ((pos + 1) // 4).
+                num_rows = raw_indices.shape[0]
+                num_reqs = forward_batch.req_pool_indices.shape[0]
+                assert num_rows % num_reqs == 0, (
+                    f"HiSparse verify: {num_rows} query rows for {num_reqs} requests"
+                )
+                device_locs = hisparse_coordinator.swap_in_selected_pages(
+                    req_pool_indices=forward_batch.req_pool_indices,
+                    compressed_seq_lens=indexer_metadata.compressed_seq_lens.to(
+                        torch.int32
+                    ),
+                    top_k_result=raw_indices.view(num_reqs, num_rows // num_reqs, -1),
+                    layer_id=compress_layer_id,
+                )
+                core_metadata.c4_sparse_page_indices = device_locs.reshape(num_rows, -1)
             else:
                 # flash_mla C4 attention requires int32 page indices.
                 core_metadata.c4_sparse_page_indices = (
