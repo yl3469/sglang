@@ -246,3 +246,129 @@ def resident_page_table(
         BLOCK=block,
     )
     return output
+
+
+@triton.jit
+def _translate_resident_blocks(
+    top_k_blocks,
+    top_k_stride,
+    req_pool_indices,
+    seq_lens,
+    resident,
+    req_to_token,
+    req_to_token_stride,
+    mapping,
+    num_real_reqs,
+    output,
+    output_stride,
+    SPARSE_BLOCK: tl.constexpr,
+    BLOCK: tl.constexpr,
+    FILL_PADDING: tl.constexpr,
+):
+    req = tl.program_id(0)
+    entry = tl.program_id(1)
+    offset = tl.program_id(2) * BLOCK + tl.arange(0, BLOCK)
+    in_block = offset < SPARSE_BLOCK
+    if req >= tl.load(num_real_reqs):
+        if FILL_PADDING:
+            tl.store(
+                output + req * output_stride + entry * SPARSE_BLOCK + offset,
+                tl.full([BLOCK], -1, tl.int32),
+                in_block,
+            )
+        return
+    rid = tl.load(req_pool_indices + req).to(tl.int64)
+    if tl.load(resident + rid) == 0:
+        return
+    block = tl.load(top_k_blocks + req * top_k_stride + entry).to(tl.int64)
+    length = tl.load(seq_lens + req).to(tl.int64)
+    position = block * SPARSE_BLOCK + offset
+    selected = in_block & (block >= 0) & (position < length)
+    logical = tl.load(
+        req_to_token + rid * req_to_token_stride + position, selected, other=0
+    ).to(tl.int64)
+    slot = tl.load(mapping + logical, selected, other=-1)
+    tl.store(
+        output + req * output_stride + entry * SPARSE_BLOCK + offset,
+        tl.where(selected, slot, -1).to(tl.int32),
+        in_block,
+    )
+
+
+def translate_resident_blocks(
+    *,
+    top_k_blocks: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    seq_lens: torch.Tensor,
+    resident: torch.Tensor,
+    req_to_token: torch.Tensor,
+    mapping: torch.Tensor,
+    num_real_reqs: torch.Tensor,
+    output: torch.Tensor,
+    sparse_block_size: int,
+    fill_padding: bool = False,
+) -> None:
+    """Write the rows attention reads for resident requests' selected blocks (MiniMax-M3).
+
+    A block-selecting sparse attention picks blocks of `sparse_block_size` positions;
+    entry j of a request's selection covers columns [j * sparse_block_size,
+    (j + 1) * sparse_block_size) of its output row, position by position, as the
+    HiSparse block swap-in kernel lays out its slot table.
+
+    Tensor layout:
+      top_k_blocks: int32/int64 [num_reqs, num_top_k], rows contiguous. Selected block
+        ids; negative entries are padding.
+      req_pool_indices: int64 [num_reqs], contiguous. Request slot of each batch row.
+      seq_lens: int32/int64 [num_reqs], contiguous. A position at or past its request's
+        length is not selected.
+      resident: int8 [num_request_slots], contiguous. Nonzero marks a resident request.
+      req_to_token: int32 [num_request_slots, max_context_len], rows contiguous. Logical
+        slot of each position.
+      mapping: int64 [num_logical_slots], contiguous. mapping[logical_slot] = the row of
+        the layer's K and V buffers that holds the slot (device or host row).
+      num_real_reqs: int32 [1]. Batch rows at or past it are CUDA-graph padding.
+      output: int32 [num_reqs, >= num_top_k * sparse_block_size], rows contiguous. Rows
+        of resident requests get mapping[req_to_token[request, position]] for their
+        selected positions and -1 elsewhere in the first num_top_k * sparse_block_size
+        columns; every other row is left as it is.
+      fill_padding: also write -1 to those columns of the CUDA-graph padding rows (the
+        all-resident decode graph, where no swap-in kernel writes them).
+    """
+    num_reqs = req_pool_indices.shape[0]
+    if num_reqs == 0:
+        return
+    num_top_k = top_k_blocks.shape[1]
+    assert top_k_blocks.ndim == 2 and top_k_blocks.shape[0] == num_reqs
+    assert top_k_blocks.dtype in (torch.int32, torch.int64)
+    assert top_k_blocks.stride(1) == 1
+    assert output.dtype == torch.int32 and output.ndim == 2 and output.stride(1) == 1
+    assert output.shape[0] == num_reqs
+    assert output.shape[1] >= num_top_k * sparse_block_size
+    assert req_pool_indices.dtype == torch.int64 and req_pool_indices.is_contiguous()
+    assert seq_lens.numel() == num_reqs and seq_lens.is_contiguous()
+    assert resident.dtype == torch.int8 and resident.is_contiguous()
+    assert req_to_token.dtype == torch.int32 and req_to_token.stride(1) == 1
+    assert mapping.dtype == torch.int64 and mapping.is_contiguous()
+    assert num_real_reqs.dtype == torch.int32
+    assert sparse_block_size > 0
+    if num_top_k == 0:
+        return
+    block = min(triton.next_power_of_2(sparse_block_size), 1024)
+    _translate_resident_blocks[
+        (num_reqs, num_top_k, triton.cdiv(sparse_block_size, block))
+    ](
+        top_k_blocks,
+        top_k_blocks.stride(0),
+        req_pool_indices,
+        seq_lens,
+        resident,
+        req_to_token,
+        req_to_token.stride(0),
+        mapping,
+        num_real_reqs,
+        output,
+        output.stride(0),
+        SPARSE_BLOCK=sparse_block_size,
+        BLOCK=block,
+        FILL_PADDING=fill_padding,
+    )

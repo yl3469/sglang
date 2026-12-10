@@ -1,5 +1,6 @@
 """Slot tables of HiSparse resident requests against gather references."""
 
+import os
 import unittest
 
 import torch
@@ -155,6 +156,120 @@ class TestHiSparseResidentRows(CustomTestCase):
                         row_pages[page_table[row, :used].long()],
                         rtol=0,
                         atol=0,
+                    )
+
+
+def _device():
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available() or os.environ.get("TRITON_INTERPRET") == "1",
+    "needs CUDA or TRITON_INTERPRET=1",
+)
+class TestHiPageResidentBlocks(CustomTestCase):
+    """MiniMax-M3 selects blocks: a resident request's slot table must hold, entry by
+    entry, the rows of every position of the selected block, as the block swap-in
+    kernel lays out a buffered request's table and as the sparse decode kernel reads
+    it (entry j at columns [j * block, (j + 1) * block))."""
+
+    def _reference(
+        self,
+        top_k,
+        req_pool_indices,
+        seq_lens,
+        resident,
+        r2t,
+        mapping,
+        n_real,
+        block,
+        fill,
+    ):
+        num_reqs, num_top_k = top_k.shape
+        expected = fill.clone()
+        for row in range(min(n_real, num_reqs)):
+            rid = int(req_pool_indices[row])
+            if not int(resident[rid]):
+                continue
+            for j in range(num_top_k):
+                b = int(top_k[row, j])
+                for off in range(block):
+                    pos = b * block + off
+                    col = j * block + off
+                    if b >= 0 and pos < int(seq_lens[row]):
+                        expected[row, col] = int(mapping[int(r2t[rid, pos])])
+                    else:
+                        expected[row, col] = -1
+        return expected
+
+    def test_selected_blocks_become_their_rows(self):
+        from sglang.kernels.ops.kvcache.hipage_resident import (
+            translate_resident_blocks,
+        )
+
+        dev = _device()
+        generator = torch.Generator().manual_seed(2)
+        for block, num_top_k, dtype in ((8, 5, torch.int32), (128, 3, torch.int64)):
+            with self.subTest(block=block, dtype=dtype):
+                context = 6 * block
+                slots = 4
+                r2t = torch.randperm(slots * context, generator=generator)
+                r2t = r2t.to(torch.int32).view(slots, context)
+                # device rows, and host rows past host_row0 (read in place)
+                mapping = torch.randperm(slots * context, generator=generator) + 10**6
+                resident = torch.tensor([0, 1, 0, 1], dtype=torch.int8)
+                # slot 3 twice: a buffered row (slot 0) and CUDA-graph padding (last)
+                req_pool_indices = torch.tensor([3, 0, 1, 3])
+                # a partial last block, a block past the length, padding entries
+                seq_lens = torch.tensor([3 * block + 5, 2 * block, 6 * block, block])
+                top_k = torch.tensor(
+                    [
+                        [3, 0, -1, 4, 1],
+                        [0, 1, -1, -1, -1],
+                        [5, 2, 0, 1, -1],
+                        [0, 1, 2, 3, 4],
+                    ]
+                )[:, :num_top_k].to(dtype)
+                width = num_top_k * block + 7  # the swap-in table is wider
+                fill = torch.full((4, width), -7, dtype=torch.int32)
+                n_real = 3
+
+                for fill_padding in (False, True):
+                    output = fill.clone().to(dev)
+                    translate_resident_blocks(
+                        top_k_blocks=top_k.to(dev),
+                        req_pool_indices=req_pool_indices.to(dev),
+                        seq_lens=seq_lens.to(dev),
+                        resident=resident.to(dev),
+                        req_to_token=r2t.to(dev),
+                        mapping=mapping.to(dev),
+                        num_real_reqs=torch.tensor([n_real], dtype=torch.int32).to(dev),
+                        output=output,
+                        sparse_block_size=block,
+                        fill_padding=fill_padding,
+                    )
+
+                    expected = self._reference(
+                        top_k,
+                        req_pool_indices,
+                        seq_lens,
+                        resident,
+                        r2t,
+                        mapping,
+                        n_real,
+                        block,
+                        fill,
+                    )
+                    if fill_padding:
+                        # the all-resident graph: padding rows select nothing
+                        expected[n_real:, : num_top_k * block] = -1
+                    torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
+                    # the buffered row keeps the swap-in kernel's output, and so does
+                    # the padded row unless asked otherwise
+                    self.assertTrue(bool((output.cpu()[1] == -7).all()))
+                    self.assertEqual(
+                        bool((output.cpu()[3, : num_top_k * block] == -7).all()),
+                        not fill_padding,
                     )
 
 
