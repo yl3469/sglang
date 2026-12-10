@@ -896,6 +896,12 @@ class HiSparseCoordinator:
             ),
         )
 
+    def _staging_kv_indices(self, req: Req) -> torch.Tensor:
+        """The logical locations of a prefilled request's rows, in row order."""
+        return self.req_to_token_pool.req_to_token[
+            req.kv.req_pool_idx, : req.extend_end
+        ]
+
     def _staged_rows(self, req: Req, device_indices: torch.Tensor) -> torch.Tensor:
         """The device rows of a prefilled request that staging copies to host."""
         return device_indices
@@ -904,9 +910,7 @@ class HiSparseCoordinator:
         """Start the host copy of a prefilled request and move it into staging."""
         req.hisparse_staging = True
 
-        full_kv_indices = self.req_to_token_pool.req_to_token[
-            req.kv.req_pool_idx, : req.extend_end
-        ].to(dtype=torch.int64, copy=True)
+        full_kv_indices = self._staging_kv_indices(req).to(dtype=torch.int64, copy=True)
         device_indices = (
             self.mem_pool_device.translate_loc_from_full_to_hisparse_device(
                 full_kv_indices

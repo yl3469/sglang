@@ -10,6 +10,7 @@ import torch
 from sglang.kernels.ops.kvcache import hipage_paging as paging_kernels
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.hipage_layout import DSV4_VALUE_BYTES, logical_rows
+from sglang.srt.mem_cache.hipage_shard import HiPageShardView
 from sglang.srt.mem_cache.stream_handoff import handed_over, staged
 from sglang.srt.utils import get_device_module
 
@@ -502,6 +503,11 @@ class HiPagePagingManager:
         """Positions [0, end) are whole pages below the page the request is writing."""
         coordinator = self._coordinator
         P = coordinator.page_size
+        shard = self._shard()
+        if shard.split:  # positions are this shard's rows
+            if coordinator.hs_spec_res:
+                return shard.whole(int(req.kv.kv_committed_len)) // P * P
+            return shard.whole(int(req.kv.kv_allocated_len) - 1) // P * P
         r = self._ratio()  # positions are rows of r tokens
         if coordinator.hs_spec_res:  # MTP: positions at or above the committed length may still be rewritten by a verify
             return int(req.kv.kv_committed_len) // r // P * P
@@ -511,8 +517,23 @@ class HiPagePagingManager:
         geo = getattr(self._coordinator, "hs_geo", None)
         return 1 if geo is None else geo.compress_ratio
 
+    def _shard(self) -> HiPageShardView:
+        """The coordinator's share of a split context (managers built without a
+        full coordinator, as unit tests do, have none)."""
+        shard = getattr(self._coordinator, "shard", None)
+        return shard if isinstance(shard, HiPageShardView) else HiPageShardView()
+
     def _req_rows(self, rid: int, start: int, end: int, step: int = 1) -> torch.Tensor:
         """Logical row locations of request slot `rid`'s row positions [start, end) with stride `step`."""
+        shard = self._shard()
+        if shard.split:
+            return shard.rows(
+                self._coordinator.req_to_token_pool.req_to_token,
+                rid,
+                start,
+                end,
+                step,
+            )
         return logical_rows(
             self._coordinator.req_to_token_pool.req_to_token,
             rid,
