@@ -18,8 +18,10 @@ from sglang.srt.configs.model_config import (
     uses_minimax_m3_nvfp4_native_stack,
 )
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.graph_variants import HiPageGraphVariants
 from sglang.srt.mem_cache.memory_pool import MiniMaxSparseKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_spec
 from sglang.srt.server_args import m3_fp8_attn_gemm_enabled
 from sglang.srt.utils import is_hip, is_npu
@@ -37,6 +39,9 @@ class MiniMaxSparseBaseBackend(AttentionBackend):
     """
 
     _linear_verify: bool = False
+    # Subclasses whose __init__ does not run this base's (MSA-v1) never take
+    # HiSparse; the class default keeps get_decode_graph_variants valid for them.
+    hisparse_coordinator = None
 
     def __new__(cls, runner: Optional[ModelRunner] = None, *args, **kwargs):
         if cls is MiniMaxSparseBaseBackend and runner is not None:
@@ -123,6 +128,17 @@ class MiniMaxSparseBaseBackend(AttentionBackend):
         self.speculative_num_draft_tokens = get_spec().speculative_num_draft_tokens
         self.dense_backend: Optional[AttentionBackend] = None
         self.indexer_cp = None
+
+    def get_decode_graph_variants(
+        self, capture_forward_mode: ForwardMode, captured_req_width: int
+    ):
+        """HiPage: a decode graph for batches whose requests all keep their KV in
+        the main pool (no swap-in; their selected blocks are translated through
+        the allocator's map), and one for every other batch."""
+        coordinator = self.hisparse_coordinator
+        if coordinator is not None and coordinator.enable_resident:
+            return HiPageGraphVariants(coordinator)
+        return None
 
     def skips_unused_dense_metadata(self) -> bool:
         return False

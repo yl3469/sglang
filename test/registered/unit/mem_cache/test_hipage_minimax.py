@@ -643,6 +643,54 @@ class TestPagedMiniMaxSwapIn(CustomTestCase):
         self.assertEqual(layer, 2)
 
 
+class TestPagedMiniMaxGraphVariants(CustomTestCase):
+    def test_paged_residency_captures_the_resident_and_the_mixed_graph(self):
+        from sglang.srt.layers.attention.graph_variants import (
+            HIPAGE_MIXED,
+            HIPAGE_RESIDENT,
+            HiPageGraphVariants,
+        )
+        from sglang.srt.layers.attention.minimax_sparse.bf16_backend import (
+            MiniMaxBF16SparseAttnBackend,
+        )
+        from sglang.srt.layers.attention.minimax_sparse.hybrid_backend import (
+            MiniMaxHybridAttnBackend,
+        )
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        sparse = object.__new__(MiniMaxBF16SparseAttnBackend)
+        hybrid = object.__new__(MiniMaxHybridAttnBackend)
+        hybrid.sparse = sparse
+        for coordinator, want in (
+            (None, None),
+            (SimpleNamespace(enable_resident=False), None),
+            (SimpleNamespace(enable_resident=True), HiPageGraphVariants),
+        ):
+            sparse.hisparse_coordinator = coordinator
+            for backend in (sparse, hybrid):
+                got = backend.get_decode_graph_variants(ForwardMode.DECODE, 1)
+                if want is None:
+                    self.assertIsNone(got)
+                else:
+                    self.assertIsInstance(got, want)
+                    self.assertIs(got.coordinator, coordinator)
+                    self.assertEqual(
+                        got.capture_labels, (HIPAGE_MIXED, HIPAGE_RESIDENT)
+                    )
+
+    def test_msa_v1_captures_one_decode_graph(self):
+        # MSA-v1's __init__ does not run the base's, so it never sets
+        # hisparse_coordinator on the instance; the class default must hold.
+        from sglang.srt.layers.attention.minimax_sparse.msa_v1_backend import (
+            MiniMaxMSAV1AttnBackend,
+        )
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        backend = object.__new__(MiniMaxMSAV1AttnBackend)
+        self.assertNotIn("hisparse_coordinator", vars(backend))
+        self.assertIsNone(backend.get_decode_graph_variants(ForwardMode.DECODE, 1))
+
+
 class TestPagedMiniMaxRefusals(CustomTestCase):
     def test_what_paged_minimax_does_not_cover_yet(self):
         from sglang.srt import runtime_context
