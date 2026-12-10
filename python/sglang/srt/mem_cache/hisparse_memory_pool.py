@@ -21,6 +21,7 @@ from sglang.srt.mem_cache.memory_pool import (
     MHATokenToKVPool,
     unwrap_write_loc,
 )
+from sglang.srt.mem_cache.minimax_m3_nvfp4_pool import MiniMaxM3Nvfp4MainKVPool
 
 # mapping on device memory, host memory and memory allocator
 
@@ -238,6 +239,69 @@ class HiSparseMHAMainPool(HiSparseDevicePoolMappingMixin, MHATokenToKVPool):
         self, kv_cache_cpu, indices, mamba_indices=None, req_pool_index=None
     ):
         raise NotImplementedError("HiSparseMHAMainPool does not support load_cpu_copy")
+
+
+class HiSparseMiniMaxM3Nvfp4MainKVPool(
+    HiSparseDevicePoolMappingMixin, MiniMaxM3Nvfp4MainKVPool
+):
+    """MiniMax-M3.1 packed NVFP4 main K/V with HiSparse logical-to-device mapping.
+
+    The device pool holds ``size`` tokens in 128-token page rows; HiSparse swaps
+    whole page rows (see ``hisparse_nvfp4_pages``). The NVFP4 index K stays
+    resident at the logical size and is addressed by logical locations.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.full_to_hisparse_device_index_mapping: Optional[torch.Tensor] = None
+        self.is_hisparse_nvfp4_main = True
+
+    @property
+    def bytes_per_token_k(self) -> int:
+        # The K half of a page row, per token (payload and block scales).
+        return self.head_num * (self.payload_bytes_per_head + self.scale_bytes_per_head)
+
+    def _translate_loc_to_hisparse_device(self, indices: torch.Tensor) -> torch.Tensor:
+        assert self.full_to_hisparse_device_index_mapping is not None
+        return super()._translate_loc_to_hisparse_device(indices)
+
+    def translate_loc_from_full_to_compressed(
+        self, full_indices: torch.Tensor
+    ) -> torch.Tensor:
+        return full_indices
+
+    def set_kv_buffer(
+        self,
+        layer: RadixAttention,
+        loc_info,
+        cache_k: torch.Tensor,
+        cache_v: torch.Tensor,
+        k_scale: Optional[float] = None,
+        v_scale: Optional[float] = None,
+        layer_id_override: Optional[int] = None,
+    ) -> None:
+        raw_loc, _, _ = unwrap_write_loc(loc_info)
+        super().set_kv_buffer(
+            layer,
+            self.translate_loc_to_hisparse_device(raw_loc),
+            cache_k,
+            cache_v,
+            k_scale,
+            v_scale,
+            layer_id_override=layer_id_override,
+        )
+
+    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
+        raise NotImplementedError(
+            "HiSparseMiniMaxM3Nvfp4MainKVPool does not support get_cpu_copy"
+        )
+
+    def load_cpu_copy(
+        self, kv_cache_cpu, indices, mamba_indices=None, req_pool_index=None
+    ):
+        raise NotImplementedError(
+            "HiSparseMiniMaxM3Nvfp4MainKVPool does not support load_cpu_copy"
+        )
 
 
 class HiSparseHiCacheBuffer:

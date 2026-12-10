@@ -6420,6 +6420,7 @@ class MiniMaxSparseKVPool(KVCache):
         index_k_pool_cls=MHATokenToKOnlyPool,
         enable_hisparse: bool = False,
         host_to_device_ratio: int = 2,
+        hisparse_main_pool_cls=None,
     ):
         # Do not call super().__init__() — delegate to sub-pools instead.
         self.size = size
@@ -6465,9 +6466,39 @@ class MiniMaxSparseKVPool(KVCache):
         self._dense_layer_ids = set(local_dense_layer_ids)
         main_layer_num = len(local_dense_layer_ids) + len(local_sparse_layer_ids)
         if enable_hisparse:
-            from sglang.srt.mem_cache.hisparse_memory_pool import (
-                HiSparseMHAMainPool,
-            )
+            main_kwargs = {}
+            if hisparse_main_pool_cls is None:
+                # The sparse layers' device pool must be the HiSparse variant of
+                # main_pool_cls; a layout without one must not fall back to bf16.
+                if main_pool_cls is not MHATokenToKVPool:
+                    raise ValueError(
+                        "HiSparse has no device pool for the MiniMax main KV "
+                        f"layout {main_pool_cls.__name__}."
+                    )
+                from sglang.srt.mem_cache.hisparse_memory_pool import (
+                    HiSparseMHAMainPool,
+                )
+
+                hisparse_main_pool_cls = HiSparseMHAMainPool
+                if envs.SGLANG_HISPARSE_PAGED.get():
+                    from sglang.srt.mem_cache.hipage_memory_pool import (
+                        HiPageMHAMainPool,
+                    )
+
+                    first = local_sparse_layer_ids[0]
+                    if local_sparse_layer_ids != list(
+                        range(first, first + len(local_sparse_layer_ids))
+                    ):
+                        # The main pool's layer index is layer_id - start_layer,
+                        # and paging and its address range address layers by it.
+                        raise ValueError(
+                            "SGLANG_HISPARSE_PAGED on MiniMax-M3 needs contiguous "
+                            f"sparse layers, got {local_sparse_layer_ids}."
+                        )
+                    # HiPage: the host rows sit in the main pool's address range,
+                    # sized by the pool for this ratio.
+                    hisparse_main_pool_cls = HiPageMHAMainPool
+                    main_kwargs["host_to_device_ratio"] = host_to_device_ratio
 
             self.dense_pool = (
                 main_pool_cls(
@@ -6485,25 +6516,6 @@ class MiniMaxSparseKVPool(KVCache):
                 if local_dense_layer_ids
                 else None
             )
-            main_kwargs = {}
-            hisparse_main_pool_cls = HiSparseMHAMainPool
-            if envs.SGLANG_HISPARSE_PAGED.get():
-                from sglang.srt.mem_cache.hipage_memory_pool import HiPageMHAMainPool
-
-                first = local_sparse_layer_ids[0]
-                if local_sparse_layer_ids != list(
-                    range(first, first + len(local_sparse_layer_ids))
-                ):
-                    # The main pool's layer index is layer_id - start_layer, and
-                    # paging and its address range address layers by that index.
-                    raise ValueError(
-                        "SGLANG_HISPARSE_PAGED on MiniMax-M3 needs contiguous sparse "
-                        f"layers, got {local_sparse_layer_ids}."
-                    )
-                # HiPage: the host rows sit in the main pool's address range, sized
-                # by the pool for this ratio.
-                hisparse_main_pool_cls = HiPageMHAMainPool
-                main_kwargs["host_to_device_ratio"] = host_to_device_ratio
             self.main_pool = hisparse_main_pool_cls(
                 size=size,
                 page_size=page_size,

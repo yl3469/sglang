@@ -74,6 +74,28 @@ def msa_v1_page_row_bytes(
     )
 
 
+def msa_v1_cell_bytes(
+    num_sparse_layers: int,
+    kv_heads: int,
+    head_dim: int,
+    index_head_dim: int,
+    *,
+    index_tokens_per_token: float = 1,
+) -> int:
+    """Device bytes per main-pool token: one aligned main row and one index row
+    per page and sparse layer. Under HiSparse the index K stays resident for the
+    whole logical pool, ``index_tokens_per_token`` (the host-to-device ratio)
+    index tokens per device token."""
+    main_row, index_row = msa_v1_page_row_bytes(
+        kv_heads, head_dim, index_head_dim, MSA_V1_PAGE_SIZE
+    )
+    return int(
+        num_sparse_layers
+        * (main_row + index_row * index_tokens_per_token)
+        // MSA_V1_PAGE_SIZE
+    )
+
+
 def _allocate_page_rows(pool: KVCache, components, num_pages: int, device: str):
     """One ``[layers, pages, row_bytes]`` slab and per-layer component views.
 
@@ -626,10 +648,18 @@ class MiniMaxM3Nvfp4KVPool(MiniMaxSparseKVPool):
             kwargs["sparse_layer_ids"]
         ):
             raise ValueError("M3.1 NVFP4 requires a K-only sparse index")
+        hisparse_main_pool_cls = None
+        if kwargs.get("enable_hisparse", False):
+            from sglang.srt.mem_cache.hisparse_memory_pool import (
+                HiSparseMiniMaxM3Nvfp4MainKVPool,
+            )
+
+            hisparse_main_pool_cls = HiSparseMiniMaxM3Nvfp4MainKVPool
         super().__init__(
             **kwargs,
             main_pool_cls=MiniMaxM3Nvfp4MainKVPool,
             index_k_pool_cls=MiniMaxM3Nvfp4IndexKPool,
+            hisparse_main_pool_cls=hisparse_main_pool_cls,
         )
         # The base fast path is a raw byte copy, which cannot serve a quantizing
         # cache; this pool dispatches to its own fused quantize+store instead.
@@ -640,6 +670,9 @@ class MiniMaxM3Nvfp4KVPool(MiniMaxSparseKVPool):
         # takes a different quantizer entirely.
         self.use_nvfp4_fused_quantize_store = (
             envs.SGLANG_OPT_USE_MINIMAX_FUSED_KV_INDEX_STORE.get()
+            # One write location serves all three streams, but under HiSparse the
+            # main K/V take device slots and the index K its logical slots.
+            and not self._enable_hisparse
             and get_platform().is_sm100
             and self.main_pool.head_dim == MiniMaxM3Nvfp4IndexKPool.INDEX_HEAD_DIM
             and self.main_pool.page_size == self.index_k_pool.page_size

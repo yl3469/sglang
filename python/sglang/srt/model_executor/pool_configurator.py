@@ -606,19 +606,15 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 speculative_algorithm=get_spec().speculative_algorithm,
             ):
                 from sglang.srt.mem_cache.minimax_m3_nvfp4_pool import (
-                    MSA_V1_PAGE_SIZE,
-                    msa_v1_page_row_bytes,
+                    msa_v1_cell_bytes,
                 )
 
-                # Each sparse layer stores one aligned main row and one index row per page.
-                return (
-                    num_sparse
-                    * sum(
-                        msa_v1_page_row_bytes(
-                            kv_heads, head_dim, indexer_head_dim, MSA_V1_PAGE_SIZE
-                        )
-                    )
-                    // MSA_V1_PAGE_SIZE
+                return msa_v1_cell_bytes(
+                    num_sparse,
+                    kv_heads,
+                    head_dim,
+                    indexer_head_dim,
+                    index_tokens_per_token=full_pool_ratio,
                 )
 
             main_pool_bytes = (
