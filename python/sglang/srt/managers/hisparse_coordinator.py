@@ -158,27 +158,34 @@ def _build_prefetch_groups(
     return groups, slot
 
 
-def check_dsv4_spec_supported() -> None:
-    """Reject what HiSparse speculative decoding on DeepSeek-V4 does not cover."""
+def dsv4_spec_unsupported() -> Optional[str]:
+    """What of the running configuration HiSparse speculative decoding on
+    DeepSeek-V4 does not cover, or None. HiPage's DeepSeek-V4 coordinator refuses
+    the same (check_dsv4_paged_supported)."""
     from sglang.srt.runtime_context import get_disagg, get_spec
     from sglang.srt.speculative.ragged_verify import ragged_verify_compact_enabled
 
     algorithm = str(get_spec().speculative_algorithm or "EAGLE").upper()
-    what = None
     if algorithm not in ("EAGLE", "NEXTN"):
-        what = (
+        return (
             f"--speculative-algorithm {algorithm} (EAGLE, MTP with the model's "
             "NextN layer, is the one covered)"
         )
-    elif _is_hip or _is_xpu:
-        what = "a platform other than CUDA (the swap kernel's V4 row layout)"
-    elif get_disagg().disaggregation_mode not in (None, "null"):
-        what = "PD disaggregation"
-    elif ragged_verify_compact_enabled():
-        what = (
+    if _is_hip or _is_xpu:
+        return "a platform other than CUDA (the swap kernel's V4 row layout)"
+    if get_disagg().disaggregation_mode not in (None, "null"):
+        return "PD disaggregation"
+    if ragged_verify_compact_enabled():
+        return (
             "SGLANG_RAGGED_VERIFY_MODE=compact (verify rows must be "
             "num_draft_tokens per request)"
         )
+    return None
+
+
+def check_dsv4_spec_supported() -> None:
+    """Reject what HiSparse speculative decoding on DeepSeek-V4 does not cover."""
+    what = dsv4_spec_unsupported()
     if what is not None:
         raise ValueError(
             "HiSparse speculative decoding on DeepSeek-V4 is not supported with "

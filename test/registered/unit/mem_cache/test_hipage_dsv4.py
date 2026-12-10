@@ -510,14 +510,29 @@ class TestPagedDSV4Coordinator(CustomTestCase):
                 hc.check_dsv4_paged_supported(num_draft_tokens=draft)
 
         check()
+        # MTP (EAGLE with the NextN layer; NEXTN is its alias) is covered.
+        check(draft=4, algo="EAGLE")
+        check(draft=8, algo="NEXTN")
         for kwargs, what in (
-            (dict(draft=3), "speculative"),
-            (dict(algo="DSPARK"), "speculative"),
             (dict(env={"SGLANG_HISPARSE_PAGED_EXCLUSIVE": "1"}), "EXCLUSIVE"),
             (dict(env={"SGLANG_HISPARSE_PAGED_SHORT_RESIDENT": "1"}), "SHORT_RESIDENT"),
             (dict(mode="decode"), "PD"),
+            (dict(mode="decode", draft=4, algo="EAGLE"), "PD"),
             (dict(backend="flashmla_mega"), "flashmla_mega"),
             (dict(backend="trtllm"), "trtllm"),
+            (
+                dict(env={"SGLANG_HISPARSE_PAGED_EXCLUSIVE": "1"}, draft=4),
+                "EXCLUSIVE",
+            ),
+            (
+                dict(env={"SGLANG_RAGGED_VERIFY_MODE": "compact"}, draft=4),
+                "compact",
+            ),
+            (dict(algo="DSPARK"), "DSPARK"),
+            (dict(draft=4, algo="DSPARK"), "DSPARK"),
+            (dict(draft=4, algo="UNO"), "UNO"),
+            (dict(draft=4, algo="DFLASH"), "DFLASH"),
+            (dict(draft=9, algo="EAGLE"), "9 draft tokens"),
         ):
             with self.subTest(what=what), self.assertRaisesRegex(ValueError, what):
                 check(**kwargs)
@@ -560,6 +575,7 @@ class TestPagedDSV4Coordinator(CustomTestCase):
         coordinator.page_size = C4
         coordinator.device_buffer_size = 128
         coordinator.enable_resident = True
+        coordinator.spec_swap = SimpleNamespace(enabled=False)
         coordinator._resident = {rid: object()}
         coordinator._gpu_rows = lambda rows: torch.tensor(rows, dtype=torch.int64)
         coordinator.reclaim_device = lambda need: True
@@ -611,6 +627,290 @@ class TestPagedDSV4Coordinator(CustomTestCase):
         self.assertEqual(new_rows[1], new_rows[0] + 1)
         # A resident request has no buffer: its reserved column is left alone.
         self.assertTrue(bool((coordinator.req_device_buffer_token_locs == -1).all()))
+
+
+class TestPagedDSV4SpecResidency(CustomTestCase):
+    """Paged residency with MTP: before a verify, every resident request's rows
+    up to those its allocated tokens complete (kv_allocated_len // 4, reserved
+    ahead) get device rows mirrored page for page, so the verify writes them
+    through the map in place."""
+
+    RID = 1
+    FRAMES = 32
+
+    def _coordinator(self, staged_rows, ratio=4):
+        cls = HiPageDSV4Coordinator if ratio == 4 else hc.HiPageCoordinator
+        c = object.__new__(cls)
+        c.page_size = C4
+        c.compress_ratio = ratio
+        c.is_dsv4_hisparse = ratio == 4
+        c.hs_geo = SimpleNamespace(compress_ratio=ratio)
+        c.enable_resident = True
+        c.hs_el = None  # no band
+        c.reclaim_device = mock.MagicMock(return_value=True)
+        c.paging = SimpleNamespace(
+            step=lambda: None,
+            _check=True,
+            num_device_pages=self.FRAMES,
+            host_row0=self.FRAMES * C4,
+            evictable=torch.zeros(self.FRAMES, dtype=torch.bool),
+            registered_len={},
+        )
+        req_to_token = torch.zeros((2, 8 * PAGE), dtype=torch.int32)
+        req_to_token[self.RID] = torch.arange(8 * PAGE, 16 * PAGE)  # pages 8..15
+        req_to_token[0] = torch.arange(16 * PAGE, 24 * PAGE)  # pages 16..23
+        c.req_to_token_pool = SimpleNamespace(req_to_token=req_to_token)
+        mapping = torch.zeros(24 * PAGE + 1, dtype=torch.int64)
+        dev = PagedTokenToKVPoolAllocator(
+            self.FRAMES * C4, C4, torch.uint8, "cpu", None, need_sort=False
+        )
+        dev.use_triton_kernels = False  # CPU tensors
+        dev.alloc(C4)  # a page someone else holds: the request's are not 1, 2...
+        c._hs_dev_len = {}
+        for rid in (self.RID, 0):  # both requests' prefill rows, page-aligned
+            prefill = dev.alloc(-(-staged_rows // C4) * C4)
+            logical = req_to_token[rid, 0 : ratio * staged_rows : ratio].long() // ratio
+            mapping[logical] = prefill[:staged_rows]
+            c._hs_dev_len[rid] = staged_rows
+        c.token_to_kv_pool_allocator = SimpleNamespace(
+            hisparse_attn_allocator=dev, full_to_hisparse_device_index_mapping=mapping
+        )
+        c._hs_arange_page = torch.arange(C4)
+        c._hs_spec_steps = [0, 0, 0]
+        c.hs_spec_reclaims = [0, 0]
+        c._resident = {}
+        return c, dev, mapping
+
+    def _req(self, rid, allocated, committed):
+        return SimpleNamespace(
+            kv=SimpleNamespace(
+                req_pool_idx=rid,
+                kv_allocated_len=allocated,
+                kv_committed_len=committed,
+            )
+        )
+
+    def _rows(self, c, mapping, end, ratio=4, rid=RID):
+        r2t = c.req_to_token_pool.req_to_token
+        return mapping[r2t[rid, 0 : ratio * end : ratio].long() // ratio]
+
+    def _assert_mirrored(self, slots):
+        # Row p sits at p % 64 of its page, and all rows of a page share one frame.
+        p = torch.arange(len(slots))
+        self.assertTrue(bool((slots % C4 == p % C4).all()))
+        frames = slots // C4
+        for page in range(-(-len(slots) // C4)):
+            self.assertEqual(len(set(frames[page * C4 : (page + 1) * C4].tolist())), 1)
+        self.assertEqual(len(set(frames.tolist())), -(-len(slots) // C4))
+
+    def test_rows_are_mirrored_page_for_page(self):
+        """kv_allocated_len not a multiple of 4: only the rows it completes. The
+        rest of the page that holds row L - 1 first, then whole new pages."""
+        c, dev, mapping = self._coordinator(staged_rows=70)
+        req = self._req(self.RID, allocated=4 * 150 + 3, committed=4 * 70 + 2)
+        c._resident[self.RID] = req
+        other = self._req(0, allocated=4 * 9, committed=4 * 9)  # buffered
+        batch = SimpleNamespace(reqs=[other, req])
+        free = dev.available_size()
+        self.assertEqual(c._hs_spec_res_prepare(batch), [1])
+        self.assertEqual(c._hs_dev_len[self.RID], 150)
+        self.assertEqual(free - dev.available_size(), C4)  # rows [128, 150): one page
+        slots = self._rows(c, mapping, 150)
+        self._assert_mirrored(slots)
+        # Rows past the allocated tokens' last complete row stay unmapped.
+        self.assertEqual(int(self._rows(c, mapping, 151)[150]), 0)
+        # Next round: rows [150, 192) in the open page, [192, 200) on a new one.
+        req.kv.kv_committed_len, req.kv.kv_allocated_len = 4 * 150, 4 * 200 + 1
+        free = dev.available_size()
+        c._hs_spec_res_prepare(batch)
+        self.assertEqual(c._hs_dev_len[self.RID], 200)
+        self.assertEqual(free - dev.available_size(), C4)
+        later = self._rows(c, mapping, 200)
+        self.assertTrue(torch.equal(later[:150], slots))  # earlier rows stay
+        self._assert_mirrored(later)
+        # Nothing new reserved: nothing moves.
+        free = dev.available_size()
+        c._hs_spec_res_prepare(batch)
+        self.assertEqual(dev.available_size(), free)
+
+    def test_two_requests_each_get_whole_pages(self):
+        """Requests of one verify batch take whole pages each: the rest of a
+        request's last new page is its next round's partial page."""
+        c, dev, mapping = self._coordinator(staged_rows=70)
+        reqs = [
+            self._req(rid, allocated=4 * (130 + 7 * rid) + 1, committed=4 * 70)
+            for rid in (0, self.RID)
+        ]
+        c._resident = {q.kv.req_pool_idx: q for q in reqs}
+        batch = SimpleNamespace(reqs=reqs)
+        self.assertEqual(c._hs_spec_res_prepare(batch), [0, 1])
+        for q in reqs:
+            q.kv.kv_allocated_len += 4 * 64
+        c._hs_spec_res_prepare(batch)
+        slots = [
+            self._rows(c, mapping, q.kv.kv_allocated_len // 4, rid=q.kv.req_pool_idx)
+            for q in reqs
+        ]
+        for one in slots:
+            self._assert_mirrored(one)
+        # No device row is shared between the two requests.
+        both = torch.cat(slots)
+        self.assertEqual(len(set(both.tolist())), both.numel())
+
+    def test_ratio_one_maps_tokens_as_before(self):
+        """DSA (ratio 1): positions are tokens, E is kv_allocated_len."""
+        c, dev, mapping = self._coordinator(staged_rows=70, ratio=1)
+        req = self._req(self.RID, allocated=192, committed=70)
+        c._resident[self.RID] = req
+        c._hs_spec_res_prepare(SimpleNamespace(reqs=[req]))
+        self.assertEqual(c._hs_dev_len[self.RID], 192)
+        self._assert_mirrored(self._rows(c, mapping, 192, ratio=1))
+
+    def test_check_refuses_a_verify_into_a_registered_page(self):
+        """SGLANG_HISPARSE_PAGED_CHECK: a row a verify may write (from the
+        committed rows on) must not sit in a registered frame."""
+        c, dev, mapping = self._coordinator(staged_rows=70)
+        req = self._req(self.RID, allocated=4 * 150, committed=4 * 129)
+        c._resident[self.RID] = req
+        batch = SimpleNamespace(reqs=[req])
+        c._hs_spec_res_prepare(batch)  # rows [129, 150) are in an open page
+        # A seal that counted the allocated length would register that page.
+        frame = int(self._rows(c, mapping, 150)[140]) // C4
+        c.paging.evictable[frame] = True
+        with self.assertRaisesRegex(RuntimeError, "unregistered device pages"):
+            c._hs_spec_res_prepare(batch)
+        c.paging.evictable[frame] = False
+        c.paging.registered_len[self.RID] = 192
+        with self.assertRaisesRegex(RuntimeError, "unregistered device pages"):
+            c._hs_spec_res_prepare(batch)
+        c.paging.registered_len[self.RID] = 128
+        c._hs_spec_res_prepare(batch)
+
+    def test_sealable_end_stops_at_the_committed_rows(self):
+        """Under MTP a page holding rows a verify may rewrite (at or above the
+        committed length) is never sealed: it may not be registered, copied to
+        host or evicted."""
+        c = object.__new__(HiPageDSV4Coordinator)
+        c.page_size = C4
+        c.hs_spec_res = True
+        c.hs_geo = SimpleNamespace(compress_ratio=4)
+        paging = object.__new__(HiPagePagingManager)
+        paging._coordinator = c
+        req = self._req(self.RID, allocated=4 * 200 + 3, committed=4 * 129 + 2)
+        self.assertEqual(paging.sealable_end(req), 128)
+        c.hs_spec_res = False  # without MTP: below the page being written
+        self.assertEqual(paging.sealable_end(req), 192)
+
+    def test_scratch_takes_device_pages_not_a_band(self):
+        """V4's range lends no band: a request's swap scratch comes from the device
+        pool's free pages, after moving resident pages to host if they are short."""
+        allocator = mock.MagicMock()
+        allocator.hisparse_attn_allocator.available_size.return_value = 0
+        allocator.hisparse_attn_allocator.alloc.side_effect = lambda n: torch.arange(
+            C4, C4 + n
+        )
+        coordinator = SimpleNamespace(
+            hs_spec_res=True,
+            hs_el={"ik": None, "kv": None},
+            token_to_kv_pool_allocator=allocator,
+            reclaim_device=mock.MagicMock(return_value=True),
+            hs_spec_reclaims=[0, 0],
+        )
+        spec = object.__new__(hc.HiPageSpecSwapManager)
+        spec._coordinator = coordinator
+        spec.enabled = True
+        spec.is_dsv4 = True
+        spec.scratch_capacity = 2 * C4
+        spec._scratch_reqs = set()
+        spec._spare_scratch = []
+        spec.req_to_scratch = torch.zeros((3, 2, 2 * C4), dtype=torch.int32)
+        spec.allocate_scratch(1)
+        allocator._hs_el_alloc_below_or_evict.assert_not_called()
+        coordinator.reclaim_device.assert_called_once_with(2 * C4)
+        self.assertTrue(
+            bool((spec.req_to_scratch[:, 1] == torch.arange(C4, 3 * C4)).all())
+        )
+        # A range that lends a band (DSA) keeps its scratch below the band.
+        coordinator.hs_el = {"ik": object(), "kv": None}
+        allocator._hs_el_alloc_below_or_evict.side_effect = lambda n: torch.arange(n)
+        spec.allocate_scratch(0)
+        allocator._hs_el_alloc_below_or_evict.assert_called_once_with(2 * C4)
+
+    def test_scratch_is_taken_with_the_request_slot(self):
+        """Admission charges a request's scratch; it is allocated with the request
+        slot (before its buffer hold), not at staging, so nothing admitted
+        meanwhile can take its rows."""
+        coordinator = object.__new__(HiPageDSV4Coordinator)
+        coordinator.spec_swap = mock.MagicMock()
+        coordinator.allocate_spec_scratch([3, 5])
+        self.assertEqual(
+            coordinator.spec_swap.allocate_scratch.call_args_list,
+            [mock.call(3), mock.call(5)],
+        )
+
+    def _staging_coordinator(self, check=True):
+        c = object.__new__(HiPageDSV4Coordinator)
+        c.compress_ratio = 4
+        c.device_buffer_size = 128  # a prompt of up to 512 tokens stays buffered
+        c.is_dsv4_hisparse = True
+        c.enable_resident = True
+        c.hs_spec_res = True
+        c.hs_short_resident = False
+        c.paging = SimpleNamespace(_check=check)
+        c._recv_buffer_hold = None
+        c._reclaim_for_buffer = lambda req: None
+        c.built = []
+        c.alloc_device_buffer = lambda req: c.built.append(("buffered", req.rid))
+        c._make_resident = lambda req: c.built.append(("resident", req.rid))
+        return c
+
+    def _stage(self, c, prompt, allocated):
+        req = SimpleNamespace(
+            rid="r",
+            kv=SimpleNamespace(req_pool_idx=self.RID, kv_allocated_len=allocated),
+            full_untruncated_fill_ids=[0] * prompt,
+        )
+        c._place_ready_req(req)
+
+    def test_check_staging_keeps_the_hold_decision(self):
+        """Under CHECK, staging asserts that the buffered/resident decision made on
+        the prompt at the request slot (the buffer hold) still holds with the
+        allocated length."""
+        for prompt, allocated, kind in (
+            (512, 512, "buffered"),  # 128 rows: fits the buffer
+            (513, 515, "buffered"),  # still 128 rows
+            (516, 516, "resident"),  # 129 rows
+            (1000, 1003, "resident"),
+        ):
+            with self.subTest(prompt=prompt, allocated=allocated):
+                c = self._staging_coordinator()
+                self._stage(c, prompt, allocated)
+                self.assertEqual(c.built, [(kind, "r")])
+        for prompt, allocated in ((512, 516), (509, 520)):
+            with self.subTest(prompt=prompt, allocated=allocated):
+                c = self._staging_coordinator()
+                with self.assertRaisesRegex(RuntimeError, "held as buffered/resident"):
+                    self._stage(c, prompt, allocated)
+                self.assertEqual(c.built, [])
+        # Without CHECK the decision is the allocated length's, unchecked.
+        c = self._staging_coordinator(check=False)
+        self._stage(c, 512, 516)
+        self.assertEqual(c.built, [("resident", "r")])
+
+    def test_v4_paged_decode_prep_refuses_speculative_decoding(self):
+        """A verify binds its rows in prepare_verify: V4's paged decode prep must
+        never run under speculative decoding."""
+        c = object.__new__(HiPageDSV4Coordinator)
+        c.enable_resident = True
+        c.compress_ratio = 4
+        c._resident = {}
+        seq = torch.tensor([517])  # closes no row: nothing to map
+        args = (seq, torch.tensor([7]), torch.tensor([self.RID]), seq, seq.new([1]))
+        c.spec_swap = SimpleNamespace(enabled=True)
+        with self.assertRaisesRegex(AssertionError, "ran under speculative decoding"):
+            c._map_resident_batch(*args)
+        c.spec_swap = SimpleNamespace(enabled=False)
+        self.assertTrue(c._map_resident_batch(*args))
 
 
 class _Launch:

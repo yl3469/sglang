@@ -26,6 +26,7 @@ from sglang.srt.managers.hipage_paging import HiPagePagingManager
 from sglang.srt.managers.hisparse_coordinator import (
     HiSparseCoordinator,
     HiSparseSpecSwapManager,
+    dsv4_spec_unsupported,
 )
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler_components.request_list import ReqList
@@ -37,6 +38,7 @@ from sglang.srt.mem_cache.allocator.hisparse import (
     DeepSeekV4HiSparseTokenToKVPoolAllocator,
     HiSparseTokenToKVPoolAllocator,
 )
+from sglang.srt.mem_cache.hipage_layout import logical_rows
 from sglang.srt.mem_cache.hipage_memory_pool import (
     HiPageC4DevicePool,
     HiPageDSATokenToKVPool,
@@ -1295,8 +1297,14 @@ class HiPageCoordinator(HiSparseCoordinator):
         """give every resident request of this verify batch the device pages of the logical pages it holds
         (kv_allocated_len, reserved ahead by spec decode), mirrored page for page: first the rest of the device page that
         holds position L - 1 (L = positions already mapped), then whole new pages. Demotes resident requests (largest
-        first) when the free pages do not cover it. Returns the batch rows that are resident afterwards."""
+        first) when the free pages do not cover it. Returns the batch rows that are resident afterwards.
+
+        Positions are rows of the pool: on DeepSeek-V4 the ratio-4 rows the allocated tokens complete
+        (kv_allocated_len // 4; a verify token below kv_allocated_len closes no row past them), at the logical row
+        location of their first token (logical_rows). Each request takes whole pages; the rest of its last page is
+        its next round's partial page."""
         P = self.page_size
+        r = 1 if self.hs_geo is None else self.hs_geo.compress_ratio
         if self.enable_resident:
             self.paging.step()
         if self.hs_band:  # lend index-K slack to the band now and then
@@ -1311,19 +1319,22 @@ class HiPageCoordinator(HiSparseCoordinator):
             for i in rows:
                 req = batch.reqs[i]
                 rid = req.kv.req_pool_idx
-                L, E = self._hs_dev_len[rid], int(req.kv.kv_allocated_len)
+                L, E = self._hs_dev_len[rid], int(req.kv.kv_allocated_len) // r
                 if E > L:
                     out.append((rid, L, min(E, -(-L // P) * P), E))
             return out
 
+        def pages(E, pe):  # device slots of the whole new pages [pe, E) takes
+            return -(-(E - pe) // P) * P
+
         rows = [i for i, req in enumerate(batch.reqs) if req.kv.req_pool_idx in res]
         todo = plan(rows)
-        need = sum(E - pe for _, _, pe, E in todo)
+        need = sum(pages(E, pe) for _, _, pe, E in todo)
         if need > dev.available_size():
             self.reclaim_device(need)
             rows = [i for i in rows if batch.reqs[i].kv.req_pool_idx in res]
             todo = plan(rows)
-            need = sum(E - pe for _, _, pe, E in todo)
+            need = sum(pages(E, pe) for _, _, pe, E in todo)
             if need > dev.available_size():
                 raise RuntimeError(
                     f"HiSparse spec residency: {need} device slots needed after reclaim"
@@ -1342,15 +1353,20 @@ class HiPageCoordinator(HiSparseCoordinator):
             for rid, L, pe, E in todo:
                 if pe > L:  # the rest of the device page that holds position L - 1
                     # a one-element index: a scalar one reads the slot back to the host
-                    base = mapping[r2t[rid, L - 1 : L].to(torch.int64)]
-                    log_parts.append(r2t[rid, L:pe])
+                    base = mapping[
+                        logical_rows(r2t, rid, L - 1, L, 1, r).to(torch.int64)
+                    ]
+                    log_parts.append(logical_rows(r2t, rid, L, pe, 1, r))
                     dev_parts.append(base + 1 + self._hs_arange_page[: pe - L])
                 if E > pe:
-                    log_parts.append(r2t[rid, pe:E])
+                    log_parts.append(logical_rows(r2t, rid, pe, E, 1, r))
                     dev_parts.append(full[off : off + E - pe].to(torch.int64))
-                    off += E - pe
+                    # whole pages: the rest of the last one is the next round's partial page
+                    off += pages(E, pe)
                 self._hs_dev_len[rid] = E
             mapping[torch.cat(log_parts).to(torch.int64)] = torch.cat(dev_parts)
+        if r > 1 and self.paging._check:
+            self._hs_spec_res_check(batch, rows, r)
         st = self._hs_spec_steps
         st[0] += 1
         st[1] += len(rows)
@@ -1368,6 +1384,34 @@ class HiPageCoordinator(HiSparseCoordinator):
                 self.hs_spec_reclaims[1],
             )
         return rows
+
+    def _hs_spec_res_check(self, batch, rows: List[int], r: int) -> None:
+        """SGLANG_HISPARSE_PAGED_CHECK (syncs): every row a verify of a resident request can write (positions from
+        its committed rows on) maps to a device row of a frame that is not registered, so no draft writes a page that
+        may have been copied to host or left the device pool."""
+        paging = self.paging
+        P = self.page_size
+        mapping = self.token_to_kv_pool_allocator.full_to_hisparse_device_index_mapping
+        r2t = self.req_to_token_pool.req_to_token
+        for i in rows:
+            req = batch.reqs[i]
+            rid = req.kv.req_pool_idx
+            c, E = int(req.kv.kv_committed_len) // r, self._hs_dev_len[rid]
+            if E <= c:
+                continue
+            slots = mapping[logical_rows(r2t, rid, c, E, 1, r).to(torch.int64)]
+            frames = (slots // P).clamp(0, paging.num_device_pages - 1)
+            ok = (
+                bool((slots >= P).all())
+                and bool((slots < paging.host_row0).all())
+                and not bool(paging.evictable[frames].any())
+                and paging.registered_len.get(rid, 0) <= c
+            )
+            if not ok:
+                raise RuntimeError(
+                    f"HiSparse paged: a verify of request slot {rid} may write rows [{c}, {E}) "
+                    "outside its own unregistered device pages"
+                )
 
     def _hs_lean_decode(
         self,
@@ -1724,12 +1768,11 @@ class HiPageCoordinator(HiSparseCoordinator):
 def check_dsv4_paged_supported(*, num_draft_tokens: int) -> None:
     """Refuse what HiPage on DeepSeek-V4 does not cover yet, before any pool or
     stream is touched."""
+    from sglang.kernels.ops.kvcache.hisparse import SPEC_SWAP_MAX_STEPS
     from sglang.srt.runtime_context import get_disagg, get_exec, get_spec
 
     what = None
-    if num_draft_tokens > 0 or get_spec().speculative_algorithm:
-        what = "speculative decoding (MTP, DSpark)"
-    elif envs.SGLANG_HISPARSE_PAGED_EXCLUSIVE.get():
+    if envs.SGLANG_HISPARSE_PAGED_EXCLUSIVE.get():
         what = "SGLANG_HISPARSE_PAGED_EXCLUSIVE"
     elif envs.SGLANG_HISPARSE_PAGED_SHORT_RESIDENT.get():
         what = "SGLANG_HISPARSE_PAGED_SHORT_RESIDENT"
@@ -1742,6 +1785,15 @@ def check_dsv4_paged_supported(*, num_draft_tokens: int) -> None:
             f"--dsv4-attn-backend {get_exec().kernel.dsv4_attn_backend} (the paged "
             "ratio-4 pool is read in the V4 KV layout through FlashMLA)"
         )
+    elif num_draft_tokens > 0 or get_spec().speculative_algorithm:
+        # MTP (EAGLE with the NextN layer, linear): what the speculative swap on
+        # V4 covers, which the buffered requests of a mixed verify batch take.
+        what = dsv4_spec_unsupported()
+        if what is None and num_draft_tokens > SPEC_SWAP_MAX_STEPS:
+            what = (
+                f"{num_draft_tokens} draft tokens (the speculative swap verifies "
+                f"at most {SPEC_SWAP_MAX_STEPS})"
+            )
     if what is not None:
         raise ValueError(
             f"SGLANG_HISPARSE_PAGED on DeepSeek-V4 is not supported with {what} yet."
@@ -1824,6 +1876,22 @@ class HiPageDSV4Coordinator(HiPageCoordinator):
         # The rows held since its request slot are this buffer's: give them back
         # to the allocator, which hands them out again just below.
         self._give_back_buffer_hold(req.kv.req_pool_idx)
+        if (
+            self.hs_spec_res
+            and self.paging._check
+            and self._can_stay_resident(req)
+            != (
+                self.host_token_len(len(req.full_untruncated_fill_ids))
+                > self._buffered_prompt_limit()
+            )
+        ):
+            # The hold at the request slot (reserve_buffered_host_rows) decided on
+            # the prompt; a reservation ahead before decode would differ.
+            raise RuntimeError(
+                f"HiSparse paged: request {req.rid} was held as buffered/resident "
+                "on its prompt but staged with kv_allocated_len "
+                f"{req.kv.kv_allocated_len}"
+            )
         if self._can_stay_resident(req):
             self._make_resident(req)
             return
@@ -1867,6 +1935,11 @@ class HiPageDSV4Coordinator(HiPageCoordinator):
         on the host mirrors: no sync."""
         if not self.enable_resident:
             return False
+        # Under speculative decoding a verify binds its rows (prepare_verify):
+        # map_last_loc_to_buffer does not run for it.
+        assert not self.spec_swap.enabled, (
+            "HiSparse paged: DeepSeek-V4 decode prep ran under speculative decoding"
+        )
         r = self.compress_ratio
         seq_cpu = [int(x) for x in seq_lens_cpu.tolist()]
         rpi_cpu = [int(x) for x in req_pool_indices_cpu.tolist()]

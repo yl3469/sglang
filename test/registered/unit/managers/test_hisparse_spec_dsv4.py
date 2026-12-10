@@ -18,6 +18,10 @@ import torch
 
 from sglang.srt.arg_groups import hisparse_hook
 from sglang.srt.managers import hisparse_coordinator as hc
+from sglang.srt.managers.hipage_coordinator import (
+    HiPageCoordinator,
+    HiPageSpecSwapManager,
+)
 from sglang.srt.managers.hisparse_coordinator import (
     HiSparseCoordinator,
     HiSparseSpecSwapManager,
@@ -102,8 +106,8 @@ class _SpecCase(CustomTestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def _coordinator(self, *, top_k=512):
-        c = object.__new__(HiSparseCoordinator)
+    def _coordinator(self, *, top_k=512, cls=HiSparseCoordinator):
+        c = object.__new__(cls)
         c.is_dsv4_hisparse = True
         c.compress_ratio = R
         c.device_buffer_size = DBS
@@ -153,8 +157,8 @@ class _SpecCase(CustomTestCase):
         c._skip_first_backup = [False] * SLOTS
         return c
 
-    def _manager(self, coordinator, num_draft_tokens):
-        spec = HiSparseSpecSwapManager(coordinator, num_draft_tokens=num_draft_tokens)
+    def _manager(self, coordinator, num_draft_tokens, cls=HiSparseSpecSwapManager):
+        spec = cls(coordinator, num_draft_tokens=num_draft_tokens)
         coordinator.spec_swap = spec
         return spec
 
@@ -250,9 +254,13 @@ class TestDSV4SpecVerifyRows(_SpecCase):
         spec.prepare_verify(_batch([req]))
         self.assertEqual(int(c.req_to_host_pool_allocated_len[0]), 4 * C4_PAGE)
 
-    def _run_rounds(self, *, n, prefill_lens, rounds, seed):
-        c = self._coordinator()
-        spec = self._manager(c, n)
+    def _run_rounds(self, *, n, prefill_lens, rounds, seed, hipage=False):
+        if hipage:  # HiPage's manager with no request resident: the stock path
+            c = self._coordinator(cls=HiPageCoordinator)
+            spec = self._manager(c, n, cls=HiPageSpecSwapManager)
+        else:
+            c = self._coordinator()
+            spec = self._manager(c, n)
         reqs = [_Request(c, rid, s0, n) for rid, s0 in enumerate(prefill_lens)]
         rng = random.Random(seed)
         mapping = c.token_to_kv_pool_allocator.full_to_hisparse_device_index_mapping
@@ -345,11 +353,155 @@ class TestDSV4SpecVerifyRows(_SpecCase):
         column dbs, and no rejected row is ever kept. 1-1-2 and 2-1-3 rounds
         often close no row; 7-1-8 rounds close two."""
         for n in (2, 3, 4, 8):
+            for hipage in (False, True):
+                with self.subTest(n=n, hipage=hipage):
+                    closed = self._run_rounds(
+                        n=n,
+                        prefill_lens=[1, 21, 37],
+                        rounds=40,
+                        seed=n,
+                        hipage=hipage,
+                    )
+                    self.assertGreater(closed, 0)
+
+
+class TestDSV4SpecPagedVerify(_SpecCase):
+    """HiPage paged residency with MTP: a resident request's verify writes go
+    through the map straight into its own mirrored device rows
+    (_hs_spec_res_prepare), so prepare and commit leave it alone; the buffered
+    requests of a mixed batch take the extra-page binding and the row commit."""
+
+    MIRROR = C4_PAGE + SLOTS * PADDED  # resident rows: past every hot buffer
+
+    def _slot(self, rid, row):
+        return self.MIRROR + rid * (WIDTH // R) + row
+
+    def _paged(self, n, resident_rids):
+        c = self._coordinator(cls=HiPageCoordinator)
+        c.mem_pool_device.data = torch.zeros(self._slot(SLOTS, 0), dtype=torch.int64)
+        c.hs_spec_res = True
+        c._gpu_rows = lambda rows: torch.tensor(rows, dtype=torch.int64)
+        mapping = c.token_to_kv_pool_allocator.full_to_hisparse_device_index_mapping
+
+        def spec_res_prepare(batch):
+            rows = []
+            for i, q in enumerate(batch.reqs):
+                if q.rid not in c._resident:
+                    continue
+                rows.append(i)
+                E = q.kv.kv_allocated_len // R
+                locs = c.req_to_token_pool.req_to_token[q.rid, 0 : R * E : R]
+                mapping[locs.to(torch.int64) // R] = self._slot(q.rid, torch.arange(E))
+            return rows
+
+        c._hs_spec_res_prepare = spec_res_prepare
+        spec = self._manager(c, n, cls=HiPageSpecSwapManager)
+        c._resident = {}
+        reqs = []
+        for rid, s0 in ((0, 70), (1, 37)):
+            if rid in resident_rids:
+                q = _Request.__new__(_Request)
+                q.c, q.rid, q.n, q.s, q.rows = c, rid, n, s0, {}
+                for p in range(s0 // R):  # prefill rows in their mirrored slots
+                    q.rows[p] = _tag(rid, p, 0, 9)
+                    c.mem_pool_device.data[self._slot(rid, p)] = q.rows[p]
+                c._resident[rid] = q
+            else:
+                q = _Request(c, rid, s0, n)
+            reqs.append(q)
+        return c, spec, reqs
+
+    def _round(self, c, spec, reqs, rnd, rng):
+        n = spec.num_draft_tokens
+        mapping = c.token_to_kv_pool_allocator.full_to_hisparse_device_index_mapping
+        batch = _batch(reqs)
+        spec.prepare_verify(batch)
+        written = {}
+        for q in reqs:  # the compressor writes each closed row through the map
+            locs = q.verify_locs()
+            for j in range(n):
+                if (q.s + j + 1) % R == 0:
+                    row = (q.s + j + 1) // R - 1
+                    slot = int(mapping[locs[j] // R])
+                    self.assertGreater(slot, 0)
+                    if q.rid in c._resident:
+                        self.assertEqual(slot, self._slot(q.rid, row))
+                    c.mem_pool_device.data[slot] = _tag(q.rid, row, rnd, j)
+                    written[(q.rid, j)] = row
+        accept_lens = [rng.randint(1, n) for _ in reqs]
+        accept_indices = torch.full((len(reqs), n), -1, dtype=torch.int64)
+        for b, a in enumerate(accept_lens):
+            accept_indices[b, :a] = b * n + torch.arange(a)
+        host_before = dict(c.mem_pool_host.data)
+        spec.commit_accept_tokens(batch, accept_indices)
+        for q, a in zip(reqs, accept_lens):
+            for j in range(a):
+                if (q.rid, j) in written:
+                    q.rows[written[(q.rid, j)]] = _tag(
+                        q.rid, written[(q.rid, j)], rnd, j
+                    )
+            q.s += a
+        return batch, host_before
+
+    def test_mixed_rounds_commit_only_the_buffered_rows(self):
+        rng = random.Random(7)
+        for n in (2, 4, 8):
             with self.subTest(n=n):
-                closed = self._run_rounds(
-                    n=n, prefill_lens=[1, 21, 37], rounds=40, seed=n
+                c, spec, reqs = self._paged(n, resident_rids=(0,))
+                res, buf = reqs
+                mapping = (
+                    c.token_to_kv_pool_allocator.full_to_hisparse_device_index_mapping
                 )
-                self.assertGreater(closed, 0)
+                for rnd in range(1, 30):
+                    _, host_before = self._round(c, spec, reqs, rnd, rng)
+                    self.assertIsNone(c._hs_verify_sel)  # a mixed batch
+                    # The resident request: nothing copied to host, its rows still
+                    # mapped to its mirrored slots, every committed row holding its
+                    # last accepted write (a rejected one is rewritten in place).
+                    new_host = {
+                        h: v
+                        for h, v in c.mem_pool_host.data.items()
+                        if host_before.get(h) != v
+                    }
+                    self.assertFalse(
+                        [v for v in new_host.values() if (v - 1) // 10**8 == res.rid]
+                    )
+                    for p in range(res.s // R):
+                        loc = int(c.req_to_token_pool.req_to_token[res.rid, R * p])
+                        self.assertEqual(int(mapping[loc // R]), self._slot(res.rid, p))
+                        self.assertEqual(
+                            int(c.mem_pool_device.data[self._slot(res.rid, p)]),
+                            res.rows[p],
+                        )
+                    # The buffered request: every committed row on host.
+                    for p in range(buf.s // R):
+                        h = int(c.req_to_host_pool[buf.rid, p])
+                        self.assertEqual(c.mem_pool_host.data[h], buf.rows[p])
+                # The extra page of the resident request was never bound.
+                self.assertTrue(
+                    bool(
+                        (c.req_device_buffer_tokens[:, res.rid, DBS + 1 :] == -1).all()
+                    )
+                )
+
+    def test_an_all_resident_round_binds_and_commits_nothing(self):
+        c, spec, reqs = self._paged(4, resident_rids=(0, 1))
+        mapping = c.token_to_kv_pool_allocator.full_to_hisparse_device_index_mapping
+        tokens = c.req_device_buffer_tokens.clone()
+        rng = random.Random(3)
+        for rnd in range(1, 10):
+            _, host_before = self._round(c, spec, reqs, rnd, rng)
+            self.assertEqual(c._hs_verify_sel, len(reqs))  # the resident graph
+            self.assertEqual(c.mem_pool_host.data, host_before)
+            self.assertTrue(torch.equal(c.req_device_buffer_tokens, tokens))
+            self.assertEqual(int(c.req_to_host_pool_allocated_len.sum()), 0)
+            for q in reqs:
+                for p in range(q.s // R):
+                    loc = int(c.req_to_token_pool.req_to_token[q.rid, R * p])
+                    self.assertEqual(int(mapping[loc // R]), self._slot(q.rid, p))
+                    self.assertEqual(
+                        int(c.mem_pool_device.data[self._slot(q.rid, p)]), q.rows[p]
+                    )
 
 
 class TestDSV4SpecAdmission(CustomTestCase):

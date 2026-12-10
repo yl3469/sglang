@@ -950,13 +950,14 @@ class C4IndexerBackendMixin:
                 : c4_sparse_page_indices.size(0)
             ]
 
-        # HiPage, all-resident decode graph: the top-k maps the selected positions
-        # through the resident page table, so it emits the rows attention reads
-        # (device or host rows) and no swap-in runs. The logits keep the logical
-        # table: index keys are addressed by the logical loc.
+        # HiPage, all-resident decode or verify graph: the top-k maps the selected
+        # positions through the resident page table, so it emits the rows attention
+        # reads (device or host rows) and no swap-in runs. The logits keep the
+        # logical table: index keys are addressed by the logical loc. A verify
+        # forward's page table and lengths are per query row already.
         topk_page_table = page_table
         hipage_resident_graph = (
-            hisparse_decode
+            (hisparse_decode or hisparse_verify)
             and hisparse_coordinator.enable_resident
             and get_capture_attention_variant() == HIPAGE_RESIDENT
         )
@@ -1176,12 +1177,19 @@ class C4IndexerBackendMixin:
                 assert num_rows % num_reqs == 0, (
                     f"HiSparse verify: {num_rows} query rows for {num_reqs} requests"
                 )
+                # The all-resident graph's top-k already holds the rows to read,
+                # one row of the table per query row.
+                top_k_result = (
+                    core_metadata.c4_sparse_page_indices.to(torch.int32).contiguous()
+                    if hipage_resident_graph
+                    else raw_indices.view(num_reqs, num_rows // num_reqs, -1)
+                )
                 device_locs = hisparse_coordinator.swap_in_selected_pages(
                     req_pool_indices=forward_batch.req_pool_indices,
                     compressed_seq_lens=indexer_metadata.compressed_seq_lens.to(
                         torch.int32
                     ),
-                    top_k_result=raw_indices.view(num_reqs, num_rows // num_reqs, -1),
+                    top_k_result=top_k_result,
                     layer_id=compress_layer_id,
                 )
                 core_metadata.c4_sparse_page_indices = device_locs.reshape(num_rows, -1)
