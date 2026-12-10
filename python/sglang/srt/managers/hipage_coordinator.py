@@ -127,14 +127,24 @@ class _HiPageDSV4Host(DeepSeekV4PagedHostPool):
         return
 
 
+def resident_only_enabled() -> bool:
+    """SGLANG_HISPARSE_PAGED_RESIDENT_ONLY, under SGLANG_HISPARSE_PAGED."""
+    return bool(
+        envs.SGLANG_HISPARSE_PAGED.get()
+        and envs.SGLANG_HISPARSE_PAGED_RESIDENT_ONLY.get()
+    )
+
+
 class HiPageSpecSwapManager(HiSparseSpecSwapManager):
     """The speculative swap of buffered requests in batches that also hold
     resident ones, whose verify tokens live in their own device pages."""
 
     # Arbitrary: more blocks than arrivals between two finishes ever need.
     MAX_SPARE_SCRATCH = 16
-    # (class default for managers built without __init__)
+    # (class defaults for managers built without __init__)
     _spare_scratch = None
+    # the buffered swap path exists
+    resident_only = False
 
     def __init__(
         self,
@@ -142,14 +152,47 @@ class HiPageSpecSwapManager(HiSparseSpecSwapManager):
         *,
         num_draft_tokens: int,
     ) -> None:
-        super().__init__(coordinator, num_draft_tokens=num_draft_tokens)
+        # Resident-only: verify rows are the requests' own pages, so the swap
+        # keeps no tables and no scratch, and its kernel's limits do not apply.
+        resident_only = num_draft_tokens > 0 and resident_only_enabled()
+        super().__init__(
+            coordinator, num_draft_tokens=0 if resident_only else num_draft_tokens
+        )
+        if resident_only:
+            self.enabled = True
+            self.num_draft_tokens = num_draft_tokens
+        self.resident_only = resident_only
         # Scratch blocks of ended resident requests, handed to the next arrivals:
         # an allocation below the band reads the free list back.
         self._spare_scratch: list = []
 
+    @property
+    def has_swap_state(self) -> bool:
+        """Whether the swap tables and per-request scratch of the buffered path exist."""
+        return self.enabled and not self.resident_only
+
+    def invalidate_cache(self, req_pool_idx: int) -> None:
+        if self.has_swap_state:
+            super().invalidate_cache(req_pool_idx)
+
+    def reset(self, req_pool_idx: int) -> None:
+        if self.has_swap_state:
+            super().reset(req_pool_idx)
+
+    def clear_scratch(self, req_pool_idx: int) -> None:
+        if self.has_swap_state:
+            super().clear_scratch(req_pool_idx)
+
+    def extend_owned_locs(
+        self, req_pool_idx: int, owned_locs: torch.Tensor
+    ) -> torch.Tensor:
+        if not self.has_swap_state:
+            return owned_locs
+        return super().extend_owned_locs(req_pool_idx, owned_locs)
+
     def allocate_scratch(self, req_pool_idx: int) -> None:
         """Reserve one request's graph-stable swap workspace at admission."""
-        if not self.enabled or req_pool_idx in self._scratch_reqs:
+        if not self.has_swap_state or req_pool_idx in self._scratch_reqs:
             return
         if self._spare_scratch:
             # Kept by a release on its own stream; this copy is queued behind the batch in flight.
@@ -189,7 +232,7 @@ class HiPageSpecSwapManager(HiSparseSpecSwapManager):
 
     def free_unrotated_scratch(self, req_pool_idx: int) -> None:
         """Free scratch before any swap kernel has changed its ownership."""
-        if not self.enabled or req_pool_idx not in self._scratch_reqs:
+        if not self.has_swap_state or req_pool_idx not in self._scratch_reqs:
             return
         if (
             self._spare_scratch is not None
@@ -237,6 +280,16 @@ class HiPageSpecSwapManager(HiSparseSpecSwapManager):
 
         if not self.enabled:
             raise RuntimeError("HiSparse spec is not initialized.")
+        if self.resident_only:
+            # Every request writes its verify KV to its own mirrored pages.
+            res_rows = coordinator._hs_spec_res_prepare(batch)
+            if len(res_rows) != len(batch.reqs):
+                raise RuntimeError(
+                    "HiSparse resident-only: a verify batch holds a request that "
+                    "is not resident"
+                )
+            coordinator._hs_verify_sel = len(batch.reqs)
+            return
         if self.num_draft_tokens > coordinator.page_size - 1:
             raise ValueError(
                 f"HiSparse spec needs {self.num_draft_tokens} verify slots, but the "
@@ -356,6 +409,11 @@ class HiPageSpecSwapManager(HiSparseSpecSwapManager):
                 # A resident request's accepted KV is already in its own slots;
                 # it is copied to host when its page leaves the device pool.
                 return
+            if self.resident_only:
+                raise RuntimeError(
+                    "HiSparse resident-only: a verify batch holds a request that "
+                    "is not resident"
+                )
             if res_rows:
                 rs = set(res_rows)
                 buf_rows = [i for i in range(len(reqs)) if i not in rs]
@@ -451,6 +509,8 @@ class HiPageCoordinator(HiSparseCoordinator):
     hs_exclusive = False
     # no request is kept in a hot buffer
     hs_short_resident = False
+    # nothing of the buffered path is built
+    hs_resident_only = False
     hs_host_scarce = False
     paging = None
     # the pool's row geometry under paged residency
@@ -525,6 +585,15 @@ class HiPageCoordinator(HiSparseCoordinator):
             raise ValueError(
                 "SGLANG_HISPARSE_PAGED_SHORT_RESIDENT needs SGLANG_HISPARSE_PAGED "
                 "and SGLANG_HISPARSE_PAGED_EXCLUSIVE."
+            )
+        # Resident-only: no request is ever buffered, so only the all-resident
+        # decode graph is captured and the speculative swap keeps no state.
+        self.hs_resident_only = resident_only_enabled()
+        if self.hs_resident_only and not self.hs_short_resident:
+            raise ValueError(
+                "SGLANG_HISPARSE_PAGED_RESIDENT_ONLY needs SGLANG_HISPARSE_PAGED, "
+                "SGLANG_HISPARSE_PAGED_EXCLUSIVE and "
+                "SGLANG_HISPARSE_PAGED_SHORT_RESIDENT."
             )
         if self.hs_short_resident and isinstance(
             self.token_to_kv_pool_allocator, HiSparseTokenToKVPoolAllocator
@@ -811,19 +880,26 @@ class HiPageCoordinator(HiSparseCoordinator):
         rpi = tuple(int(r) for r in req_pool_indices_cpu.tolist())
         self._hs_pt_batch = None
         if not rpi or any(r not in self._resident for r in rpi):
+            if rpi and self.hs_resident_only:
+                raise RuntimeError(
+                    "HiSparse resident-only: a decode batch holds a request that is "
+                    "not resident"
+                )
             return
         self._hs_pt_batch = rpi
         self._hs_pt_seq = tuple(int(x) for x in seq_lens_cpu.tolist())
 
-    def resident_page_table(self, attn_metadata) -> Optional[torch.Tensor]:
-        """While the all-resident decode graph is captured: the page table its top-k
-        maps selected positions through. None in every other forward.
+    def resident_page_table(
+        self, attn_metadata, *, decode_shaped: bool = False
+    ) -> Optional[torch.Tensor]:
+        """While the all-resident decode graph is captured (resident-only: in any
+        decode or verify forward): the page table its top-k maps selected
+        positions through. None in every other forward.
 
         Built inside the graph from the forward's own page table and the allocator's
         map, by the first indexer layer of the forward; the others reuse it."""
-        if (
-            not self.enable_resident
-            or get_capture_attention_variant() != HIPAGE_RESIDENT
+        if not self.enable_resident or not self.resident_variant_active(
+            decode_shaped=decode_shaped
         ):
             return None
         return self.resident_page_table_for(
@@ -856,6 +932,14 @@ class HiPageCoordinator(HiSparseCoordinator):
         )
         self._hs_pt_memo = (key, table)
         return table
+
+    def resident_variant_active(self, *, decode_shaped: bool) -> bool:
+        """Whether this forward takes the all-resident path: its graph is being
+        captured, or (resident-only) it is a decode or verify forward, which then
+        has no other path."""
+        if get_capture_attention_variant() == HIPAGE_RESIDENT:
+            return True
+        return self.hs_resident_only and decode_shaped
 
     def hs_batch_all_resident(self, forward_batch) -> bool:
         """The graph-variant choice: every request resident, and the page table built for exactly this batch."""
@@ -1705,7 +1789,7 @@ class HiPageCoordinator(HiSparseCoordinator):
         if (
             self.enable_resident
             and top_k_result.ndim in (2, 3)
-            and get_capture_attention_variant() == HIPAGE_RESIDENT
+            and self.resident_variant_active(decode_shaped=True)
         ):
             # The all-resident graph's top-k already emitted the rows to read.
             locs = top_k_result

@@ -790,9 +790,12 @@ class HiSparseCoordinator:
     def reserve_buffered_host_rows(self, reqs: List[Req]) -> None:
         """Take, with their request slots, the host rows admission charged."""
 
-    def resident_page_table(self, attn_metadata) -> Optional[torch.Tensor]:
+    def resident_page_table(
+        self, attn_metadata, *, decode_shaped: bool = False
+    ) -> Optional[torch.Tensor]:
         """The page table a decode graph's top-k maps selected positions
-        through, when the coordinator supplies one."""
+        through, when the coordinator supplies one. decode_shaped: the forward
+        is a decode or a verify."""
         return None
 
     def _init_shared_index_prefetch(
