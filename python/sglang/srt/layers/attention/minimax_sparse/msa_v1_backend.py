@@ -37,6 +37,10 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
         self.kv_pool = runner.token_to_kv_pool
         if not isinstance(self.kv_pool, MiniMaxM3Nvfp4KVPool):
             raise ValueError("M3.1 NVFP4 attention requires a packed NVFP4 KV pool")
+        coordinator = getattr(runner, "hisparse_coordinator", None)
+        if coordinator is not None and coordinator.enable_resident:
+            # This __init__ does not run the base's, so refuse HiPage here.
+            self._check_hisparse_paged()
         self.token_to_kv_pool = self.kv_pool
         self.req_to_token_pool = runner.req_to_token_pool
         self.req_to_token = runner.req_to_token_pool.req_to_token

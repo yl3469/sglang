@@ -754,6 +754,63 @@ class TestPagedMiniMaxRefusals(CustomTestCase):
                 hc.hisparse_coordinator_cls(allocator), hsc.HiSparseCoordinator
             )
 
+    def test_the_backend_must_take_the_slot_table_and_pages_of_one_block(self):
+        from sglang.srt.layers.attention.minimax_sparse.bf16_backend import (
+            MiniMaxBF16SparseAttnBackend,
+        )
+        from sglang.srt.layers.attention.minimax_sparse.msa_v1_backend import (
+            MiniMaxMSAV1AttnBackend,
+        )
+        from sglang.srt.layers.attention.minimax_sparse.rocm_backend import (
+            MiniMaxROCmSparseAttnBackend,
+        )
+
+        for cls, page, error in (
+            (MiniMaxBF16SparseAttnBackend, 128, None),
+            (MiniMaxBF16SparseAttnBackend, 64, "page size"),
+            (MiniMaxMSAV1AttnBackend, 128, "NVFP4"),
+            (MiniMaxROCmSparseAttnBackend, 128, "NVFP4"),
+        ):
+            with self.subTest(cls=cls.__name__, page=page):
+                backend = object.__new__(cls)
+                backend.page_size, backend.block_size_k = page, 128
+                if error is None:
+                    backend._check_hisparse_paged()
+                else:
+                    with self.assertRaisesRegex(ValueError, error):
+                        backend._check_hisparse_paged()
+
+    def test_msa_v1_init_refuses_paged_residency(self):
+        from sglang.srt.layers.attention.minimax_sparse.msa_v1_backend import (
+            MiniMaxMSAV1AttnBackend,
+        )
+        from sglang.srt.mem_cache.minimax_m3_nvfp4_pool import MiniMaxM3Nvfp4KVPool
+
+        runner = SimpleNamespace(
+            token_to_kv_pool=object.__new__(MiniMaxM3Nvfp4KVPool),
+            hisparse_coordinator=SimpleNamespace(enable_resident=True),
+        )
+        with self.assertRaisesRegex(ValueError, "NVFP4"):
+            MiniMaxMSAV1AttnBackend(runner)
+
+    def test_nvfp4_pool_refuses_paged_residency_before_mapping(self):
+        from sglang.srt.mem_cache.minimax_m3_nvfp4_pool import MiniMaxM3Nvfp4KVPool
+
+        kwargs = dict(
+            dense_layer_ids=[],
+            sparse_layer_ids=[0, 1],
+            disable_value_sparse_layer_ids=[0, 1],
+            enable_hisparse=True,
+        )
+        with (
+            mock.patch.dict(os.environ, {"SGLANG_HISPARSE_PAGED": "1"}),
+            mock.patch.object(
+                MiniMaxSparseKVPool, "__init__", side_effect=AssertionError("mapped")
+            ),
+            self.assertRaisesRegex(ValueError, "NVFP4 KV"),
+        ):
+            MiniMaxM3Nvfp4KVPool(**kwargs)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=3)

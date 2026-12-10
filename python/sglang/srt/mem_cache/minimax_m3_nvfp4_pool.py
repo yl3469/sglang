@@ -612,6 +612,14 @@ class MiniMaxM3Nvfp4KVPool(MiniMaxSparseKVPool):
     """MSA-v1 main K/V and single-head index K, all packed as NVFP4."""
 
     def __init__(self, **kwargs):
+        if kwargs.get("enable_hisparse") and envs.SGLANG_HISPARSE_PAGED.get():
+            # Refuse before the main pool maps and pins its host range: MSA-v1
+            # attention reads packed NVFP4 pages, not HiPage's slot tables.
+            raise ValueError(
+                "SGLANG_HISPARSE_PAGED does not support NVFP4 KV (MiniMax-M3.1) "
+                "yet; on MiniMax-M3 it needs the CUDA BF16 / FP8 sparse attention "
+                "backend."
+            )
         if kwargs["dense_layer_ids"]:
             raise ValueError("M3.1 NVFP4 requires sparse attention in every layer")
         if set(kwargs["disable_value_sparse_layer_ids"]) != set(

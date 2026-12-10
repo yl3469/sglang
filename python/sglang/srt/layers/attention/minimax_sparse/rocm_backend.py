@@ -73,6 +73,9 @@ def dense_metadata_unused(sparse_backend) -> bool:
 class MiniMaxROCmSparseAttnBackend(MiniMaxBF16SparseAttnBackend):
     """ROCm sparse attention backend extending the Triton pipeline with gfx950 optimizations."""
 
+    # HiPage needs CUDA virtual memory management.
+    _supports_hisparse_paged = False
+
     def _init_platform_extensions(self, spec) -> None:
         init_sparse_backend(self, spec)
         if spec.speculative_algorithm is not None and spec.speculative_eagle_topk != 1:

@@ -29,6 +29,10 @@ logger = logging.getLogger(__name__)
 class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
     """CUDA BF16 / FP8 sparse attention backend (Triton + optional fmha_sm100 MSA)."""
 
+    # Under HiSparse the Triton decode reads the swap-in slot table, which HiPage
+    # fills with device and host rows of the main pool's range.
+    _supports_hisparse_paged = True
+
     def __init__(self, runner: ModelRunner):
         super().__init__(runner)
         self._native_sparse_ok = False

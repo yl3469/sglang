@@ -39,6 +39,9 @@ class MiniMaxSparseBaseBackend(AttentionBackend):
     """
 
     _linear_verify: bool = False
+    # HiPage (SGLANG_HISPARSE_PAGED) reads host rows in place through the swap-in
+    # slot table: only backends that take it say so.
+    _supports_hisparse_paged: bool = False
     # Subclasses whose __init__ does not run this base's (MSA-v1) never take
     # HiSparse; the class default keeps get_decode_graph_variants valid for them.
     hisparse_coordinator = None
@@ -122,12 +125,31 @@ class MiniMaxSparseBaseBackend(AttentionBackend):
             self._loc_mapping = (
                 self.kv_pool.main_pool.full_to_hisparse_device_index_mapping
             )
+            if self.hisparse_coordinator.enable_resident:
+                self._check_hisparse_paged()
         else:
             self._loc_mapping = None
 
         self.speculative_num_draft_tokens = get_spec().speculative_num_draft_tokens
         self.dense_backend: Optional[AttentionBackend] = None
         self.indexer_cp = None
+
+    def _check_hisparse_paged(self) -> None:
+        """Refuse HiPage where its slot tables do not apply."""
+        if not self._supports_hisparse_paged:
+            raise ValueError(
+                "SGLANG_HISPARSE_PAGED on MiniMax-M3 needs the CUDA BF16 / FP8 sparse "
+                f"attention backend, not {type(self).__name__} (NVFP4 KV, "
+                "MiniMax-M3.1, ROCm and NPU are not supported)."
+            )
+        if self.page_size != self.block_size_k:
+            # A selected block is then one page: paging's page scores and moves
+            # follow the sparse attention's selection unit.
+            raise ValueError(
+                "SGLANG_HISPARSE_PAGED on MiniMax-M3 needs the KV page size to equal "
+                f"the sparse block size ({self.block_size_k}), got "
+                f"--page-size {self.page_size}."
+            )
 
     def get_decode_graph_variants(
         self, capture_forward_mode: ForwardMode, captured_req_width: int
