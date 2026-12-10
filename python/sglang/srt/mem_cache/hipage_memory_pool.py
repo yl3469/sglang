@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import List, Optional, Union
+from typing import List, Optional, Tuple, Union
 
 import torch
 
@@ -17,7 +17,10 @@ from sglang.srt.mem_cache.hipage_layout import (
     DSV4_VALUE_BYTES,
     HiPageRowGeometry,
 )
-from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
+from sglang.srt.mem_cache.hisparse_memory_pool import (
+    HiSparseDSATokenToKVPool,
+    HiSparseMHAMainPool,
+)
 from sglang.srt.mem_cache.index_key_cache import IndexKeyCache
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
@@ -586,4 +589,263 @@ class HiPageC4DevicePool(HiSparseC4DevicePool):
             mapping=mapping,
             seq_lens=one,
             page_size=self.page_size,
+        )
+
+
+class HiPageMHAMainPool(HiSparseMHAMainPool):
+    """MiniMax-M3's HiSparse main pool with its K and V device rows and the host
+    pool's rows in one mapped address range: every layer's K device rows, then
+    every layer's V device rows, each region followed by its host rows (2 x
+    layer_num regions with one host row index). A map entry at or above
+    host_row0 then names a host row that attention reads in place, in K and in
+    V; get_key_buffer / get_value_buffer return the whole region (device rows, a
+    gap, host rows) for that.
+
+    No band: the index pools (index_kv_pool, index_k_pool) stay allocated whole,
+    so there is nothing to lend, and the device rows are mapped once."""
+
+    # (class defaults for pools built without __init__: no mapped range)
+    _hs_el = None
+    _hs_va = None
+
+    def __init__(
+        self,
+        size: int,
+        page_size: int,
+        dtype: torch.dtype,
+        head_num: int,
+        head_dim: int,
+        layer_num: int,
+        device: str,
+        enable_memory_saver: bool,
+        start_layer: Optional[int] = None,
+        end_layer: Optional[int] = None,
+        *,
+        host_to_device_ratio: float,
+    ):
+        # The parent constructor creates the buffers: they are views of the
+        # range, which these describe.
+        self._hs_va = None
+        self._hs_el = None
+        self._hs_ratio = host_to_device_ratio
+        super().__init__(
+            size=size,
+            page_size=page_size,
+            dtype=dtype,
+            head_num=head_num,
+            head_dim=head_dim,
+            layer_num=layer_num,
+            device=device,
+            enable_memory_saver=enable_memory_saver,
+            start_layer=start_layer,
+            end_layer=end_layer,
+        )
+
+    def _check_paged_supported(self) -> None:
+        """Refuse, before any mapping, what the range cannot hold or serve."""
+        what = None
+        if self.dtype not in (
+            torch.bfloat16,
+            torch.float16,
+            torch.float8_e4m3fn,
+            torch.float8_e5m2,
+        ):
+            what = f"a {self.dtype} KV cache"
+        elif self.is_quantized_kv_cache:
+            what = f"the {self.quant_method.name} KV cache method"
+        elif self.head_dim != self.v_head_dim:
+            what = "K and V of different head dims"
+        elif self.kv_cache_layout != "nhd":
+            what = f"the {self.kv_cache_layout} KV layout"
+        elif self.post_capture_active:
+            what = "post-capture KV backing"
+        elif self.memory_saver_adapter.enabled:
+            what = "the memory saver"
+        elif self.enable_custom_mem_pool:
+            what = "a custom memory pool (PD NVLink transfers)"
+        elif is_hip() or is_npu() or is_xpu():
+            what = (
+                "a platform other than CUDA (it needs CUDA virtual memory management "
+                "and host memory the GPU reads in place)"
+            )
+        if what is not None:
+            raise ValueError(
+                f"SGLANG_HISPARSE_PAGED on MiniMax-M3 is not supported with {what}."
+            )
+
+    def _hs_row_bytes(self) -> int:
+        """Bytes of one token of one layer's K (and V: the same head dims)."""
+        return self.head_num * self.head_dim * self.store_dtype.itemsize
+
+    def _hs_host_rows(self) -> int:
+        """The host pool's tokens: HiSparseMHATokenToKVPoolHost.size for
+        device_capacity_tokens=self.size (pool_host/base.py), its padding page
+        included. It covers the allocator's logical pool and its padding page."""
+        P = self.page_size
+        return (int(self.size * self._hs_ratio) // P + 1) * P
+
+    def _create_buffers(self):
+        self._check_paged_supported()
+        from sglang.srt.mem_cache.hipage_elastic import ElasticFamily
+        from sglang.srt.mem_cache.pool_host.base import host_memory_preflight
+
+        L, P = self.layer_num, self.page_size
+        row = self._hs_row_bytes()
+        rows = self.size + P  # the padded page (slot 0's) included, as unpaged
+        host_rows = self._hs_host_rows()
+        allocation_bytes, available_bytes = host_memory_preflight(
+            [host_rows * row] * (2 * L), device=self.device
+        )
+        if allocation_bytes > available_bytes:
+            raise ValueError(
+                "Not enough host memory for the HiPage MiniMax-M3 host rows: "
+                f"{allocation_bytes / 1e9:.2f} GB requested, "
+                f"{available_bytes / 1e9:.2f} GB free."
+            )
+        # Regions K_0 .. K_{L-1}, V_0 .. V_{L-1}: rows of one size, so one host row
+        # index (h0) for all of them, which paging requires.
+        fam = ElasticFamily(
+            self.device,
+            2 * L,
+            rows * row,
+            rows * row,  # mapped once: no band
+            "kv",
+            host_rows=host_rows,
+            item=row,
+            page=P,
+        )
+        self._hs_va = fam
+
+        def device_rows(region: int, dim: int) -> torch.Tensor:
+            return (
+                fam.view(region, rows * row)
+                .view(self.store_dtype)
+                .view(rows, self.head_num, dim)
+            )
+
+        self.k_buffer = [device_rows(l, self.head_dim) for l in range(L)]
+        self.v_buffer = [device_rows(L + l, self.v_head_dim) for l in range(L)]
+        for buf in (*self.k_buffer, *self.v_buffer):  # the static pool's torch.zeros
+            buf.zero_()
+        self.k_scale_buffer = None
+        self.v_scale_buffer = None
+        self.native_k_scale_buffer = None
+        self.native_v_scale_buffer = None
+        self.dq_k_buffer = None
+        self.dq_v_buffer = None
+        self._kv_buffer_descs = self._build_kv_buffer_descs()
+        self._init_data_ptrs_and_strides()
+        # The range's limits, as the paging allocator reads them: no band lent from
+        # index keys (the index pools are allocated whole), rows mapped once.
+        self._hs_el = dict(
+            size=self.size,
+            row=row,
+            E=0,
+            band_max=0,
+            k_min=self.size,
+            k_max=self.size,
+            kv=fam,
+            ik=None,
+            pinned=True,
+            dev_max_page=self.size // P,
+        )
+        logger.info(
+            "HiPage MiniMax-M3: %d layers x K and V (%d device rows + %d host rows of "
+            "%d B); host row 0 at index %d",
+            L,
+            rows,
+            host_rows,
+            row,
+            fam.host_row0(0),
+        )
+
+    def _hs_unified_view(self, region: int, dim: int) -> torch.Tensor:
+        view = (
+            self._hs_va.unified_view(region)
+            .view(self.store_dtype)
+            .view(-1, self.head_num, dim)
+        )
+        return view.view(self.dtype) if self.store_dtype != self.dtype else view
+
+    def _get_key_buffer(self, layer_id: int):
+        """The layer's whole K region: device rows, the range's gap, then its host
+        rows from host_row0 on. Required: the sparse decode kernel reads a slot
+        modulo the buffer's rows, so a view of the device rows alone would read a
+        host slot as some device row. Writers, the swap-in kernel and prefill
+        gathers get it too; they only touch device rows."""
+        return self._hs_unified_view(layer_id - self.start_layer, self.head_dim)
+
+    def _get_value_buffer(self, layer_id: int):
+        """_get_key_buffer for the layer's V region."""
+        return self._hs_unified_view(
+            self.layer_num + layer_id - self.start_layer, self.v_head_dim
+        )
+
+    def hs_host_region(
+        self, host_rows: int
+    ) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
+        """The host pool's K and V buffers (layer_first): per layer [host_rows,
+        head_num, head_dim] over the host rows of its K and of its V region."""
+        fam = self._hs_va
+        assert fam is not None and host_rows == fam.host_rows, (
+            host_rows,
+            fam.host_rows if fam is not None else None,
+        )
+        region = fam.host_region()
+        L = self.layer_num
+
+        def host_rows_of(r: int, dim: int) -> torch.Tensor:
+            return region[r].view(self.store_dtype).view(host_rows, self.head_num, dim)
+
+        return (
+            [host_rows_of(l, self.head_dim) for l in range(L)],
+            [host_rows_of(L + l, self.v_head_dim) for l in range(L)],
+        )
+
+    def hs_paged_geometry(self) -> HiPageRowGeometry:
+        """Paging's view: one token per row of row bytes in K and in V (two
+        tensors per layer that move together); pages of page_size rows."""
+        return HiPageRowGeometry(
+            page_rows=self.page_size,
+            row_stride=self._hs_row_bytes(),
+            compress_ratio=1,
+            row_copy="linear",
+            tensors_per_layer=2,
+            rowcache_needs_prefetch=False,
+        )
+
+    def hs_layer_ptrs(self) -> list:
+        """Per pool layer, the base addresses of its K and its V rows."""
+        return [
+            [int(k.data_ptr()), int(v.data_ptr())]
+            for k, v in zip(self.k_buffer, self.v_buffer)
+        ]
+
+    def hs_paged_warmup(self) -> None:
+        """Load the resident-row kernels paging launches on this pool while device
+        memory has room (a Triton kernel first loaded with the pool full fails to
+        load): the length mask and the block translation."""
+        from sglang.kernels.ops.kvcache.hipage_resident import (
+            mask_resident_seq_lens,
+            translate_resident_blocks,
+        )
+
+        dev = self.device
+        one = torch.zeros(1, dtype=torch.int64, device=dev)
+        resident = torch.zeros(1, dtype=torch.int8, device=dev)
+        lens = mask_resident_seq_lens(
+            seq_lens=one, req_pool_indices=one, resident=resident
+        )
+        translate_resident_blocks(
+            top_k_blocks=torch.full((1, 1), -1, dtype=torch.int32, device=dev),
+            req_pool_indices=one,
+            seq_lens=lens,
+            resident=resident,
+            req_to_token=torch.zeros(
+                (1, self.page_size), dtype=torch.int32, device=dev
+            ),
+            mapping=torch.zeros(self.page_size, dtype=torch.int64, device=dev),
+            num_real_reqs=torch.zeros(1, dtype=torch.int32, device=dev),
+            output=torch.empty((1, self.page_size), dtype=torch.int32, device=dev),
+            sparse_block_size=self.page_size,
         )
