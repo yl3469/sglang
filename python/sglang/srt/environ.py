@@ -870,8 +870,10 @@ class Envs:
     # (fast over NVLink-C2C: GB200 / GB300). On DSA, index-key memory not yet in use
     # is lent to the device pool. On DeepSeek-V4 it covers the offloaded ratio-4
     # layers (DeepSeek-V4.1 has none, so HiSparse refuses it); it needs the V4 KV
-    # layout (not --dsv4-attn-backend flashmla_mega / trtllm) and a co-located
-    # server (no PD) without speculative decoding.
+    # layout (not --dsv4-attn-backend flashmla_mega / trtllm) and no speculative
+    # decoding, on a co-located server or on a PD decode server with the fake
+    # transfer backend (decode-only emulation: each prompt is placed on device and
+    # host rows as a local prefill leaves it, with no KV written).
     SGLANG_HISPARSE_PAGED = EnvBool(False)
     # Index-key pages kept mapped above the highest logical page in use.
     SGLANG_HISPARSE_PAGED_INDEX_K_HEADROOM_PAGES = EnvInt(4096)

@@ -629,6 +629,27 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             and hasattr(self.token_to_kv_pool_allocator, "alloc_extend_swa_tail")
         )
 
+    def _hisparse_paged(self) -> bool:
+        """HiPage on DeepSeek-V4 (a fake-transfer decode server only): prompts are
+        placed on device rows at pre-allocation (`prepopulate_prompt`)."""
+        if not self.scheduler.enable_hisparse:
+            return False
+        coordinator = self.scheduler.hisparse_coordinator
+        return bool(getattr(coordinator, "enable_resident", False)) and bool(
+            coordinator.is_dsv4_hisparse
+        )
+
+    def _drain_paged_releases(self) -> None:
+        """HiPage: ended requests give their rows back before the admission budgets
+        are read (a decode server has no staging step that does it). On one
+        attention-TP rank, only those whose last forward has run. With several, all
+        of them, waiting for that forward: what is released decides which requests
+        are pre-allocated, and every rank must pre-allocate the same ones, while a
+        non-blocking drain stops wherever that rank's GPU happens to be."""
+        self.scheduler.hisparse_coordinator.run_deferred_releases(
+            block=get_parallel().attn_tp_size > 1
+        )
+
     def _budgets_count_from_zero(self) -> bool:
         """Whether the preallocation budgets count from zero: over a shared memory each
         is minus what it holds back, priced beside the request (`prealloc_fits`)."""
@@ -1689,6 +1710,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         if not self.queue:
             # Nothing to preallocate: skip the capacity budgets below.
             return [], []
+        if self._hisparse_paged():
+            self._drain_paged_releases()
 
         failed_reqs = []
         preallocated_reqs = []
@@ -1749,7 +1772,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         # waiting_queue reqs already have device buffers (allocated in admit_request_direct),
         # only transfer_queue reqs are pending device buffer allocation.
         hisparse_req_budget = float("inf")
-        if self.scheduler.enable_hisparse:
+        # HiPage: a long prompt takes no hot buffer; a buffered one is charged its
+        # buffer in tokens (`request_slot_reserve`).
+        if self.scheduler.enable_hisparse and not self._hisparse_paged():
             coordinator = self.scheduler.hisparse_coordinator
             per_req_device_tokens = (
                 coordinator.padded_buffer_size + coordinator.spec_swap.scratch_capacity
@@ -1888,6 +1913,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             full_required_for_admission = self._required_admission_tokens(
                 decode_req.req, required_alloc_tokens, prefix_len, retractable_tokens
             )
+            if self._hisparse_paged():
+                # A prompt that stays buffered holds its hot buffer's extra rows
+                # from pre-allocation on.
+                full_required_for_admission += (
+                    self.token_to_kv_pool_allocator.request_slot_reserve(
+                        has_req_pool_slot=False, prefill_tokens=fill_len
+                    )
+                )
             window_admission_tokens = None
             if uses_swa_tail_prealloc:
                 _, window_required = self._prealloc_required(decode_req.req)
@@ -2825,6 +2858,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             # The admission prices the reservation beside each request
             # (`ChainAllocator.prealloc_fits`): no scalar is read.
             available_size = 0
+        elif self._hisparse_paged():
+            # Prompts take ratio-4 device rows at pre-allocation: the logical
+            # pool, or the device rows free and those moving resident pages to
+            # host would free, whichever is smaller.
+            available_size = self.token_to_kv_pool_allocator.full_available_size()
         elif self.scheduler.enable_hisparse:
             logical_allocator = self.token_to_kv_pool_allocator.logical_attn_allocator
             if self._uses_swa_tail_prealloc() and hasattr(
@@ -3084,14 +3122,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 # HiSparse pools keep one window.
                 swa_tail_len=next(iter(window_tails.values()), fill_len),
             )
-            # Allocate host indices for the RDMA transfer target.
-            host_indices = coordinator.mem_pool_host.alloc_paged_token_slots(
-                coordinator.req_to_host_pool,
-                coordinator.req_to_host_pool_allocated_len,
-                req.kv.req_pool_idx,
-                0,
-                coordinator.host_token_len(fill_len),
-            )
+            if self._hisparse_paged():
+                # HiPage (fake transfer): placed below, once the row is written.
+                host_indices = None
+            else:
+                # Allocate host indices for the RDMA transfer target.
+                host_indices = coordinator.mem_pool_host.alloc_paged_token_slots(
+                    coordinator.req_to_host_pool,
+                    coordinator.req_to_host_pool_allocated_len,
+                    req.kv.req_pool_idx,
+                    0,
+                    coordinator.host_token_len(fill_len),
+                )
         else:
             kv_loc = self._alloc_for_decode_prealloc(
                 allocator,
@@ -3139,6 +3181,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         # Return the transfer destination indices:
         if self.scheduler.enable_hisparse:
+            if host_indices is None:
+                # The prompt counts as prepopulated: its ratio-4 rows get device
+                # rows and host slots as a local prefill and its staging leave them.
+                host_indices = self.scheduler.hisparse_coordinator.prepopulate_prompt(
+                    req, fill_len
+                )
             return host_indices
         return kv_loc
 

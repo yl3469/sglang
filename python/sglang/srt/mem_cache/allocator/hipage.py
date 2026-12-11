@@ -17,6 +17,7 @@ from sglang.srt.mem_cache.hisparse_memory_pool import (
 from sglang.srt.mem_cache.stream_handoff import handed_over
 from sglang.srt.mem_cache.utils import get_num_new_pages
 from sglang.srt.platforms import current_platform
+from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.memory_pool import MiniMaxSparseKVPool
@@ -786,6 +787,38 @@ class HiPageDSV4TokenToKVPoolAllocator(
             last_loc,
             extend_num_tokens,
         )
+
+    def alloc_c4_rows(self, compressed_logical: torch.Tensor):
+        """A prompt admitted with its logical rows already taken (a decode server
+        with the fake transfer backend): device rows for its ratio-4 rows [0, n),
+        given in order as logical row locations, taken as a prefill's
+        `alloc_extend` takes them (fresh pages, page-aligned and contiguous within
+        each page; resident pages move to host first when short), and the map to
+        them. Returns the device rows, or None when they do not fit (the map is
+        left as it was)."""
+        n = int(compressed_logical.numel())
+        if n == 0:
+            return torch.empty(0, dtype=torch.int64, device=self.device)
+        P = self.hisparse_page_size
+        dev = self.hisparse_attn_allocator
+        num_pages = -(-n // P)
+        if self._reclaimer is not None and num_pages > dev.available_size() // P:
+            self._reclaimer.reclaim_device(num_pages * P)
+        if num_pages > dev.available_size() // P:
+            return None
+        device = self.device
+        rows = dev.alloc_extend(
+            async_h2d([0], dtype=torch.int64, device=device),
+            torch.tensor([0], dtype=torch.int64),
+            async_h2d([n], dtype=torch.int64, device=device),
+            torch.tensor([n], dtype=torch.int64),
+            async_h2d([-1], dtype=torch.int64, device=device),
+            n,
+        )
+        assert rows is not None, "HiPage allocation failed in alloc_c4_rows"
+        rows = rows.to(torch.int64)
+        self.full_to_hisparse_device_index_mapping[compressed_logical] = rows
+        return rows
 
     def free_compressed(self, compressed_indices: torch.Tensor):
         hisparse_indices = self.hisparse_kvcache.translate_loc_to_hisparse_device(

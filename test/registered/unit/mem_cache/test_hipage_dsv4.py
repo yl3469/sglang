@@ -464,6 +464,51 @@ class TestPagedDSV4Allocator(_PoolCase):
         reclaimer.reclaim_device = lambda need: False
         self.assertIsNone(allocator.alloc_buffer_extra(300))
 
+    def test_a_prepopulated_prompt_takes_rows_as_a_prefill_does(self):
+        # A fake-transfer decode server: the logical rows are taken at
+        # pre-allocation, the ratio-4 rows after them.
+        allocator = self._allocator()
+        reclaimer = _Reclaimer(allocator)
+        allocator.set_reclaimer(reclaimer)
+        mapping = allocator.full_to_hisparse_device_index_mapping
+        locs = allocator.logical_attn_allocator.alloc(4 * PAGE)[:1000]
+        compressed = allocator.hisparse_kvcache.translate_loc_from_full_to_compressed(
+            locs
+        )
+        self.assertEqual(compressed.numel(), 250)
+        rows = allocator.alloc_c4_rows(compressed)
+        self.assertEqual(reclaimer.reclaims, [])  # room enough: nothing moves
+        self.assertTrue(torch.equal(mapping[compressed], rows))
+        # Fresh pages, page-aligned and contiguous within each page, below host rows.
+        self.assertTrue(bool((rows < allocator.host_row0).all()))
+        self.assertTrue(bool((rows >= C4).all()))  # never the padding page
+        self.assertTrue(bool((rows[::C4] % C4 == 0).all()))
+        for page in range(4):
+            run = rows[page * C4 : (page + 1) * C4]
+            self.assertTrue(torch.equal(run - run[0], torch.arange(run.numel())))
+        self.assertEqual(allocator.alloc_c4_rows(compressed[:0]).numel(), 0)
+
+    def test_a_prepopulated_prompt_reclaims_only_when_short(self):
+        allocator = self._allocator()
+        reclaimer = _Reclaimer(allocator)
+        allocator.set_reclaimer(reclaimer)
+        dev = allocator.hisparse_attn_allocator
+        allocator.taken = dev.alloc(dev.available_size() - C4)  # one free page
+        mapping = allocator.full_to_hisparse_device_index_mapping
+        locs = allocator.logical_attn_allocator.alloc(2 * PAGE)[:300]  # 75 rows
+        compressed = allocator.hisparse_kvcache.translate_loc_from_full_to_compressed(
+            locs
+        )
+        self.assertIsNotNone(allocator.alloc_c4_rows(compressed))
+        self.assertEqual(reclaimer.reclaims, [2 * C4])  # two pages, in rows
+        self.assertTrue(bool((mapping[compressed] > 0).all()))
+        # Nothing left to move: no rows, and the map is left alone.
+        allocator.free(locs)
+        allocator.taken = torch.cat([allocator.taken, dev.alloc(dev.available_size())])
+        reclaimer.reclaim_device = lambda need: False
+        self.assertIsNone(allocator.alloc_c4_rows(compressed))
+        self.assertFalse(bool(mapping[compressed].any()))
+
     def test_clear_keeps_the_reserved_pages(self):
         allocator = self._allocator()
         reclaimer = _Reclaimer(allocator)
@@ -555,12 +600,22 @@ class TestPagedDSV4Coordinator(CustomTestCase):
             )
 
     def test_what_paged_v4_does_not_cover_is_refused(self):
-        def check(env=None, mode="null", backend="flashmla", draft=0, algo=None):
+        def check(
+            env=None,
+            mode="null",
+            backend="flashmla",
+            draft=0,
+            algo=None,
+            transfer="mooncake",
+        ):
             with (
                 mock.patch.dict(os.environ, env or {}),
                 mock.patch(
                     "sglang.srt.runtime_context.get_disagg",
-                    lambda: SimpleNamespace(disaggregation_mode=mode),
+                    lambda: SimpleNamespace(
+                        disaggregation_mode=mode,
+                        disaggregation_transfer_backend=transfer,
+                    ),
                 ),
                 mock.patch(
                     "sglang.srt.runtime_context.get_exec",
@@ -578,7 +633,18 @@ class TestPagedDSV4Coordinator(CustomTestCase):
                 hc.check_dsv4_paged_supported(num_draft_tokens=draft)
 
         check()
+        # A decode-only emulation: a decode server whose prompts are prepopulated.
+        check(mode="decode", transfer="fake")
+        fake_decode = dict(mode="decode", transfer="fake")
         for kwargs, what in (
+            (dict(mode="decode", transfer="nixl"), "PD"),
+            (dict(mode="prefill", transfer="fake"), "PD"),
+            (dict(draft=3, **fake_decode), "speculative"),
+            (dict(backend="flashmla_mega", **fake_decode), "flashmla_mega"),
+            (
+                dict(env={"SGLANG_HISPARSE_PAGED_EXCLUSIVE": "1"}, **fake_decode),
+                "EXCLUSIVE",
+            ),
             (dict(draft=3), "speculative"),
             (dict(algo="DSPARK"), "speculative"),
             (dict(env={"SGLANG_HISPARSE_PAGED_EXCLUSIVE": "1"}), "EXCLUSIVE"),
@@ -679,6 +745,270 @@ class TestPagedDSV4Coordinator(CustomTestCase):
         self.assertEqual(new_rows[1], new_rows[0] + 1)
         # A resident request has no buffer: its reserved column is left alone.
         self.assertTrue(bool((coordinator.req_device_buffer_token_locs == -1).all()))
+
+
+class TestPagedDSV4Prepopulate(_PoolCase):
+    """A decode server with the fake transfer backend (decode-only emulation): a
+    prompt arrives with its logical rows taken and no KV written. HiPage places
+    its ratio-4 rows as a local prefill and its staging copy leave them (device
+    rows, and host slots nothing is copied to); from admission on, the paging
+    code runs as after a local prefill."""
+
+    BUFFER, PADDED = 128, 192
+    _allocator = TestPagedDSV4Allocator._allocator
+
+    def setUp(self):
+        super().setUp()
+        allocator = self._allocator()
+        allocator.configure_paged_buffer(
+            device_buffer_size=self.BUFFER, padded_buffer_size=self.PADDED
+        )
+        c4 = allocator.hisparse_kvcache
+        host = _HiPageDSV4Host(
+            pool_name="dsv4_hisparse_c4",
+            device_buffers=c4.kv_buffer,
+            item_bytes=c4.bytes_per_page_padded,
+            num_host_pages=c4._hs_va.host_rows // C4,
+            slot_page_size=C4,
+            layout="layer_first",
+            pin_memory=False,
+            hs_device_pool=c4,
+        )
+
+        def no_copy(*args, **kwargs):
+            raise AssertionError("a prepopulated prompt copies no KV")
+
+        for name in (
+            "backup_from_device_all_layer",
+            "backup_tokens_from_device_all_layer",
+            "load_to_device_per_layer",
+        ):
+            setattr(host, name, no_copy)
+        slots, layers = 4, c4.layer_num
+        co = object.__new__(HiPageDSV4Coordinator)
+        co.page_size, co.compress_ratio = C4, 4
+        co.device_buffer_size, co.padded_buffer_size = self.BUFFER, self.PADDED
+        co.enable_resident = co.is_dsv4_hisparse = True
+        co.token_to_kv_pool_allocator = allocator
+        co.mem_pool_device = c4
+        co.mem_pool_host = host
+        co.req_to_token_pool = SimpleNamespace(
+            req_to_token=torch.zeros((slots, PAGE * 16), dtype=torch.int32)
+        )
+        co.req_to_host_pool = torch.full(
+            (slots, allocator.hs_logical_rows()), -1, dtype=torch.int64
+        )
+        co.req_to_host_pool_allocated_len = torch.zeros(slots, dtype=torch.int64)
+        co.req_to_device_buffer = torch.zeros((slots, self.PADDED), dtype=torch.int64)
+        co.req_device_buffer_size = torch.zeros(slots, dtype=torch.int64)
+        shape = (layers, slots, self.PADDED)
+        co.req_device_buffer_tokens = torch.full(shape, -1, dtype=torch.int32)
+        co.req_device_buffer_token_locs = torch.full(shape, -1, dtype=torch.int32)
+        co._device_buffer_arange_i32 = torch.arange(self.BUFFER, dtype=torch.int32)
+        co._lru_init = torch.arange(self.BUFFER, dtype=torch.int16)
+        co.lru_slots = co._lru_init.repeat(layers, slots, 1)
+        co.req_resident = torch.zeros(slots, dtype=torch.int8)
+        co._resident, co._hs_staged_len, co._hs_dev_len = {}, {}, {}
+        co._skip_first_backup = [False] * slots
+        co.decode_producer_stream = None
+        co._has_pending_backup = False
+        co.write_staging_stream = SimpleNamespace(synchronize=lambda: None)
+        co.spec_swap = mock.MagicMock()
+        co.paging = mock.MagicMock(num_evictable_pages=0, _n_onhost=0)
+        co.paging.registered_len = {}
+
+        def reclaim_device(need):
+            raise AssertionError("room enough: nothing moves to host")
+
+        co.reclaim_device = reclaim_device
+        allocator.set_reclaimer(co)
+        self.co, self.allocator, self.host = co, allocator, host
+        self.dev = allocator.hisparse_attn_allocator
+        self.mapping = allocator.full_to_hisparse_device_index_mapping
+        self.h0 = allocator.host_row0
+
+    def _request(self, rid, tokens):
+        """Pre-allocation's logical rows (the decode prealloc's own work), then
+        the prompt's placement."""
+        locs = self.allocator.logical_attn_allocator.alloc(-(-tokens // PAGE) * PAGE)
+        self.co.req_to_token_pool.req_to_token[rid, :tokens] = locs[:tokens].to(
+            torch.int32
+        )
+        req = SimpleNamespace(
+            rid=f"r{rid}",
+            kv=SimpleNamespace(
+                req_pool_idx=rid, kv_allocated_len=tokens, kv_committed_len=tokens
+            ),
+            full_untruncated_fill_ids=[0] * (tokens + 1),
+            extend_end=tokens,
+            hisparse_staging=False,
+        )
+        host = self.co.prepopulate_prompt(req, tokens)
+        return req, locs, host
+
+    def _rows(self, req):
+        rid = req.kv.req_pool_idx
+        logical = self.co.req_to_token_pool.req_to_token[rid, 3 : req.extend_end : 4]
+        return self.mapping[logical.to(torch.int64) // 4]
+
+    def test_a_long_prompt_is_placed_and_admitted_resident(self):
+        co, dev = self.co, self.dev
+        dev_free, host_free = dev.available_size(), self.host.available_size()
+        # 1000 tokens: 250 ratio-4 rows on four fresh pages.
+        a, a_locs, a_host = self._request(1, 1000)
+        rows = self._rows(a)
+        self.assertEqual(rows.numel(), 250)
+        self.assertTrue(bool((rows < self.h0).all()) and bool((rows > 0).all()))
+        self.assertTrue(bool((rows[::C4] % C4 == 0).all()))
+        self.assertEqual(dev.available_size(), dev_free - 4 * C4)
+        self.assertEqual(a_host.numel(), 250)  # staging's host slots, uncopied
+        self.assertEqual(int(co.req_to_host_pool_allocated_len[1]), 4 * C4)
+        self.assertEqual(co._hs_staged_len[1], 250)
+        self.assertTrue(a.hisparse_staging)
+        self.assertFalse(co._recv_buffer_hold)  # long: no hot buffer
+        co.paging.register.assert_not_called()  # nothing leaves before admission
+
+        # Admission: resident on its prompt pages, which paging takes over.
+        co.admit_request_direct(a)
+        self.assertFalse(a.hisparse_staging)
+        self.assertIn(1, co._resident)
+        self.assertEqual(int(co.req_resident[1]), 1)
+        self.assertEqual(int(co.req_device_buffer_size[1]), 0)
+        self.assertTrue(co._skip_first_backup[1])
+        co.paging.register.assert_called_once_with(1, a)
+        co.spec_swap.allocate_scratch.assert_not_called()  # no hot buffer
+
+        # It ends: paging lets its pages go; the allocator frees its rows and the
+        # coordinator its host slots.
+        co.release_request(a)
+        self.assertNotIn(1, co._resident)
+        co.paging.release.assert_called_once_with(1)
+        self.allocator.free(a_locs)
+        self.assertEqual(dev.available_size(), dev_free)
+        self.assertEqual(self.host.available_size(), host_free)
+
+    def test_a_short_prompt_holds_and_then_builds_its_hot_buffer(self):
+        co, dev = self.co, self.dev
+        free = dev.available_size()
+        # 300 tokens: 75 rows on two pages; its buffer adds one page, held now.
+        c, _, _ = self._request(1, 300)
+        self.assertEqual(set(co._recv_buffer_hold), {1})
+        self.assertEqual(dev.available_size(), free - 3 * C4)
+        co.admit_request_direct(c)
+        self.assertFalse(co._recv_buffer_hold)
+        self.assertNotIn(1, co._resident)
+        self.assertEqual(int(co.req_device_buffer_size[1]), self.PADDED)
+        self.assertEqual(dev.available_size(), free - 3 * C4)  # the same rows
+        buffer = co.req_to_device_buffer[1]
+        self.assertTrue(bool((buffer > 0).all()) and bool((buffer < self.h0).all()))
+        self.assertEqual(int(torch.unique(buffer).numel()), self.PADDED)
+        self.assertTrue(co._skip_first_backup[1])
+        co.spec_swap.allocate_scratch.assert_called_once_with(1)
+
+    def test_an_aborted_prompt_gives_everything_back(self):
+        co, dev = self.co, self.dev
+        free, host_free = dev.available_size(), self.host.available_size()
+        for rid, tokens in ((1, 300), (2, 1000)):
+            req, locs, _ = self._request(rid, tokens)
+            co.release_request(req)  # before admission: still in staging
+            self.assertFalse(req.hisparse_staging)
+            self.allocator.free(locs)  # release_kv_cache's free of the logical rows
+            self.assertFalse(co._recv_buffer_hold)
+            self.assertEqual(dev.available_size(), free)
+            self.assertEqual(self.host.available_size(), host_free)
+        co.paging.register.assert_not_called()
+
+    def test_a_prompt_short_of_rows_moves_resident_pages_to_host(self):
+        co, dev = self.co, self.dev
+        reclaims = []
+
+        def reclaim_device(need):
+            reclaims.append(need)
+            dev.free(taken[:need])
+            return True
+
+        co.reclaim_device = reclaim_device
+        taken = dev.alloc(dev.available_size() - C4)  # one free page
+        self._request(1, 1000)  # four pages
+        self.assertEqual(reclaims, [4 * C4])
+
+    def test_admission_without_paging_is_unchanged(self):
+        # Stock HiSparse on a fake decode: a padded hot buffer, all misses.
+        co = object.__new__(HiPageDSV4Coordinator)
+        co.enable_resident, co.is_dsv4_hisparse = False, True
+        co.compress_ratio, co.device_buffer_size = 4, self.BUFFER
+        co.req_device_buffer_tokens = torch.zeros((1, 2, self.PADDED))
+        co._skip_first_backup = [False] * 2
+        co.spec_swap = mock.MagicMock()
+        co.alloc_device_buffer = mock.MagicMock()
+        co.prepopulate_prompt = mock.MagicMock()
+        req = SimpleNamespace(
+            rid="r",
+            kv=SimpleNamespace(req_pool_idx=1, kv_allocated_len=4000),
+            hisparse_staging=False,
+        )
+        co.admit_request_direct(req)
+        co.alloc_device_buffer.assert_called_once_with(req)
+        co.prepopulate_prompt.assert_not_called()
+        self.assertTrue(
+            bool((co.req_device_buffer_tokens[:, 1, : self.BUFFER] == -1).all())
+        )
+
+
+class TestPagedDSV4FakeDecodeQueue(CustomTestCase):
+    """A fake-transfer decode server under HiPage admits by device rows: those
+    free and those moving resident pages to host would free."""
+
+    def _queue(self, enable_resident):
+        from sglang.srt.disaggregation.decode import DecodePreallocQueue
+
+        queue = object.__new__(DecodePreallocQueue)
+        queue.scheduler = SimpleNamespace(
+            enable_hisparse=True,
+            hisparse_coordinator=SimpleNamespace(
+                enable_resident=enable_resident, is_dsv4_hisparse=True
+            ),
+            last_batch=None,
+        )
+        queue.token_to_kv_pool_allocator = SimpleNamespace(
+            full_available_size=lambda: 4000,
+            logical_attn_allocator=SimpleNamespace(
+                full_available_size=lambda: 9000, available_size=lambda: 9000
+            ),
+        )
+        queue._need_space_for_single_req = lambda retractable: 0
+        queue._active_reserved_tokens = lambda extra_reserved_reqs: 100
+        queue._budgets_count_from_zero = lambda: False
+        queue._uses_swa_tail_prealloc = lambda: True
+        queue._retracted_token_counts = lambda: (0, None)
+        return queue
+
+    def test_the_budget_reads_device_rows_under_paging(self):
+        self.assertEqual(self._queue(True)._allocatable_token_budgets(), 4000 - 100)
+        # Stock HiSparse admits by the logical pool (the host holds the prompt).
+        self.assertEqual(self._queue(False)._allocatable_token_budgets(), 9000 - 100)
+        self.assertTrue(self._queue(True)._hisparse_paged())
+        self.assertFalse(self._queue(False)._hisparse_paged())
+
+    def _drain_blocks(self, attn_tp_size):
+        queue = self._queue(True)
+        drain = mock.Mock()
+        queue.scheduler.hisparse_coordinator.run_deferred_releases = drain
+        with mock.patch(
+            "sglang.srt.disaggregation.decode.get_parallel",
+            return_value=SimpleNamespace(attn_tp_size=attn_tp_size),
+        ):
+            queue._drain_paged_releases()
+        drain.assert_called_once()
+        return drain.call_args.kwargs["block"]
+
+    def test_the_drain_waits_when_attention_tp_ranks_must_agree(self):
+        # One rank (the DP-attention shape): release what has run, so the forward
+        # in flight keeps overlapping.
+        self.assertFalse(self._drain_blocks(1))
+        # Several: each rank's GPU may be elsewhere, and the released rows decide
+        # which requests every rank pre-allocates.
+        self.assertTrue(self._drain_blocks(4))
 
 
 class _Launch:

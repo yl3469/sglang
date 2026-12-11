@@ -1727,7 +1727,10 @@ class HiPageCoordinator(HiSparseCoordinator):
 
 def check_dsv4_paged_supported(*, num_draft_tokens: int) -> None:
     """Refuse what HiPage on DeepSeek-V4 does not cover yet, before any pool or
-    stream is touched."""
+    stream is touched. A PD decode server with the fake transfer backend is
+    covered: its prompts are placed as a local prefill leaves them, with no KV
+    written (`prepopulate_prompt`)."""
+    from sglang.srt.mem_cache.sparsity.factory import is_hisparse_fake_decode
     from sglang.srt.runtime_context import get_disagg, get_exec, get_spec
 
     what = None
@@ -1737,8 +1740,14 @@ def check_dsv4_paged_supported(*, num_draft_tokens: int) -> None:
         what = "SGLANG_HISPARSE_PAGED_EXCLUSIVE"
     elif envs.SGLANG_HISPARSE_PAGED_SHORT_RESIDENT.get():
         what = "SGLANG_HISPARSE_PAGED_SHORT_RESIDENT"
-    elif get_disagg().disaggregation_mode not in (None, "null"):
-        what = "PD disaggregation"
+    elif (
+        get_disagg().disaggregation_mode not in (None, "null")
+        and not is_hisparse_fake_decode()
+    ):
+        what = (
+            "PD disaggregation other than a decode server with the fake transfer "
+            "backend"
+        )
     elif not torch.cuda.is_available() or torch.version.hip is not None:
         what = "a platform other than CUDA (it needs CUDA virtual memory management)"
     elif get_exec().kernel.dsv4_attn_backend in ("flashmla_mega", "trtllm"):
@@ -1759,6 +1768,8 @@ class HiPageDSV4Coordinator(HiPageCoordinator):
     that closes a row (seq_len % 4 == 0) maps it next to the request's previous
     row. A shorter prompt gets its whole hot buffer when its staging completes,
     as on main."""
+
+    _hs_prepop_count = 0  # (class default) prepopulated admissions (fake transfer)
 
     def __init__(self, *args, num_draft_tokens: int = 0, **kwargs):
         if envs.SGLANG_HISPARSE_PAGED.get():
@@ -1804,25 +1815,106 @@ class HiPageDSV4Coordinator(HiPageCoordinator):
         if not self.enable_resident:
             return
         for req in reqs:
-            rid = req.kv.req_pool_idx
-            held = self._recv_buffer_hold
-            if held is not None and rid in held:
-                continue
-            total = len(req.full_untruncated_fill_ids)
-            if self.host_token_len(total) > self._buffered_prompt_limit():
-                continue  # stays resident on its prefill pages
-            slots = self.token_to_kv_pool_allocator.alloc_buffer_extra(total)
-            if slots is None:
-                logger.warning(
-                    "HiSparse paged: no device rows to hold for the hot buffer of "
-                    "request %s; they are taken when its staging completes",
-                    req.rid,
-                )
-                continue
-            if slots.numel() > 0:
-                if held is None:
-                    held = self._recv_buffer_hold = {}
-                held[rid] = staged(slots)
+            self._hold_buffer_rows(req, len(req.full_untruncated_fill_ids))
+
+    def _hold_buffer_rows(self, req: Req, tokens: int) -> None:
+        """Hold the device rows the hot buffer of a `tokens`-token prompt adds to
+        its prompt pages, if it will stay buffered (once per request slot)."""
+        rid = req.kv.req_pool_idx
+        held = self._recv_buffer_hold
+        if held is not None and rid in held:
+            return
+        if self.host_token_len(tokens) > self._buffered_prompt_limit():
+            return  # stays resident on its prompt pages
+        slots = self.token_to_kv_pool_allocator.alloc_buffer_extra(tokens)
+        if slots is None:
+            logger.warning(
+                "HiSparse paged: no device rows to hold for the hot buffer of "
+                "request %s; they are taken when its staging completes",
+                req.rid,
+            )
+            return
+        if slots.numel() > 0:
+            if held is None:
+                held = self._recv_buffer_hold = {}
+            held[rid] = staged(slots)
+
+    # ---- a decode server with the fake transfer backend -----------------------------------------------------------
+    def prepopulate_prompt(self, req: Req, fill_len: int) -> torch.Tensor:
+        """Paged residency on a decode server with the fake transfer backend: place
+        a pre-allocated prompt's ratio-4 rows as a local prefill and a completed
+        staging copy leave them, writing no KV (decode-only emulation: the prompt
+        counts as prepopulated). Every row gets a device row (`alloc_c4_rows`, as
+        the prefill's `alloc_extend`: resident pages move to host for room) and a
+        host slot (staging's, uncopied: once the request is admitted its whole
+        pages leave the device by a map flip like any staged page). A prompt that
+        will stay buffered also holds its hot buffer's extra rows. The request is
+        in staging until `admit_request_direct`. Returns its host slots (the fake
+        transfer's destination, which nothing reads)."""
+        assert self.enable_resident
+        rid = req.kv.req_pool_idx
+        r = self.compress_ratio
+        rows = fill_len // r
+        # The logical row of tokens [r*i, r*i + r) is the last token's location / r
+        # (logical pages are r-aligned): translate_loc_from_full_to_compressed
+        # without its host sync.
+        logical = (
+            self.req_to_token_pool.req_to_token[rid, r - 1 : rows * r : r].to(
+                torch.int64
+            )
+            // r
+        )
+        if self.token_to_kv_pool_allocator.alloc_c4_rows(logical) is None:
+            raise RuntimeError(
+                f"HiSparse paged: no device rows for the {rows} ratio-4 rows of "
+                f"request {req.rid}. There is a bug in memory estimation."
+            )
+        host_indices = self.mem_pool_host.alloc_paged_token_slots(
+            self.req_to_host_pool,
+            self.req_to_host_pool_allocated_len,
+            rid,
+            0,
+            rows,
+        )
+        self._hs_staged_len[rid] = rows
+        req.hisparse_staging = True
+        self._hold_buffer_rows(req, fill_len)
+        return host_indices
+
+    def admit_request_direct(self, req: Req) -> None:
+        """Paged residency (a fake-transfer decode server): the prompt was placed
+        by `prepopulate_prompt`; it leaves staging as a local prefill does (resident
+        on its prompt pages, or a hot buffer built from them), with no preload."""
+        if not self.enable_resident:
+            super().admit_request_direct(req)
+            return
+        self._place_ready_req(req)
+        self._skip_first_backup[req.kv.req_pool_idx] = True
+        req.hisparse_staging = False
+        self._log_prepopulated(req)
+
+    def _log_prepopulated(self, req: Req) -> None:
+        """Placement after a prepopulated admission: the first few, then every 64th."""
+        n = self._hs_prepop_count = self._hs_prepop_count + 1
+        if n > 8 and n % 64:
+            return
+        P = self.page_size
+        rows = self._hs_staged_len.get(req.kv.req_pool_idx, 0)
+        paging = self.paging
+        logger.info(
+            "HiSparse paged (fake transfer): admitted %d prepopulated requests; "
+            "request %s: %d ratio-4 rows (%d pages) %s; pool: %d pages registered "
+            "in HBM, %d on host, %d resident requests, %d device rows free",
+            n,
+            req.rid,
+            rows,
+            -(-rows // P),
+            "resident" if req.kv.req_pool_idx in self._resident else "buffered",
+            paging.num_evictable_pages,
+            paging._n_onhost,
+            len(self._resident),
+            self.token_to_kv_pool_allocator.hisparse_attn_allocator.available_size(),
+        )
 
     def _place_ready_req(self, req: Req) -> None:
         # The rows held since its request slot are this buffer's: give them back
