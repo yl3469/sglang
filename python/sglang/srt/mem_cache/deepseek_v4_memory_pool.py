@@ -1765,7 +1765,44 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             )
             assert not self._unified_kv, "unified_kv has no low compress ratio layout"
 
+        # HiSparse ratio-4 layers kept resident: a full-size pool of their own, addressed
+        # by the logical compressed loc like the ratio-4 pool without HiSparse.
+        self.c4_resident_layer_ids: frozenset = frozenset()
+        self.c4_resident_kv_pool: Optional[DeepSeekV4SingleKVPool] = None
         if not self._unified_kv:
+            if enable_hisparse and layer_counts.get(4):
+                from sglang.srt.mem_cache.sparsity.factory import (
+                    hisparse_resident_layers,
+                )
+
+                self.c4_resident_layer_ids = hisparse_resident_layers(
+                    idx
+                    for idx in range(self._stage_start, self._stage_end)
+                    if self.compression_ratios[idx] == 4
+                )
+            if self.c4_resident_layer_ids:
+                from sglang.srt.mem_cache.sparsity.factory import (
+                    check_hisparse_resident_layers_supported,
+                )
+
+                check_hisparse_resident_layers_supported()
+                layer_counts[4] -= len(self.c4_resident_layer_ids)
+                self.c4_resident_kv_pool = self._make_kv_pool(
+                    size=self.c4_logical_size,
+                    page_size=page_size // 4,
+                    dtype=dtype,
+                    layer_num=len(self.c4_resident_layer_ids),
+                    device=device,
+                    enable_memory_saver=enable_memory_saver,
+                    global_page_size=page_size,
+                    cls=kv_pool_cls,
+                    kv_layout=self.compressed_kv_layout(4),
+                )
+                logger.info(
+                    "DeepSeek-V4 HiSparse: ratio-4 layers "
+                    f"{sorted(self.c4_resident_layer_ids)} stay resident in device memory; "
+                    f"{layer_counts[4]} offload"
+                )
             for ratio, config in configs.items():
                 pool_cls = kv_pool_cls
                 extra = {}
@@ -1822,13 +1859,16 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                     "index-K pool."
                 )
                 index_k_page8 = False
+        # Resident ratio-4 layers keep their index keys in the ratio-4 indexer pool
+        # too, after the offloaded layers' (see _init_compressed_layer_mapping).
         self.index_pools: dict[int, DeepSeekV4IndexerPool] = {
             ratio: self._make_indexer_pool(
                 config.indexer_size,
                 page_size // ratio,
                 dtype,
                 self.indexer_head_dim,
-                layer_counts[ratio],
+                layer_counts[ratio]
+                + (len(self.c4_resident_layer_ids) if ratio == 4 else 0),
                 device,
                 enable_memory_saver,
                 global_page_size=page_size,
@@ -2043,19 +2083,48 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
 
     def _init_compressed_layer_mapping(self):
         layer_counts = {0: 0, **{ratio: 0 for ratio in self.kv_pools}}
+        resident_count = 0
         total_L = len(self.compression_ratios)
         self.layer_mapping: List[Optional[DeepSeekV4LayerItem]] = [None] * total_L
+        # A layer's index in its ratio's indexer pool. The compress_layer_id except
+        # for resident ratio-4 layers: their KV pool numbers them from 0, but they
+        # share the ratio-4 indexer pool with the offloaded layers and follow them.
+        self._index_layer_id: List[Optional[int]] = [None] * total_L
+        # A ratio-4 layer's rank among the stage's ratio-4 layers in model order,
+        # resident or offloaded: the indexer top-k capturer's layer slot.
+        self._c4_capture_slot: List[Optional[int]] = [None] * total_L
+        c4_rank = 0
+        resident_ids = getattr(self, "c4_resident_layer_ids", ())
+        num_c4_offloaded = sum(
+            1
+            for idx in range(self._stage_start, self._stage_end)
+            if self.compression_ratios[idx] == 4 and idx not in resident_ids
+        )
 
         for idx in range(self._stage_start, self._stage_end):
             ratio = self.compression_ratios[idx]
             if ratio not in layer_counts:
                 raise ValueError(f"Unsupported compression ratio: {ratio}")
+            if ratio == 4:
+                self._c4_capture_slot[idx] = c4_rank
+                c4_rank += 1
             if ratio in (1, 2):
                 sources = self.sources_by_ratio[ratio]
                 compress_layer_id = sources.index(self.source_layer_of(idx))
+            elif ratio == 4 and idx in resident_ids:
+                # Resident under HiSparse: its own layer index in the full-size pool.
+                self.layer_mapping[idx] = DeepSeekV4LayerItem(
+                    compress_ratio=ratio,
+                    compress_layer_id=resident_count,
+                    compress_kv_pool=self.c4_resident_kv_pool,
+                )
+                self._index_layer_id[idx] = num_c4_offloaded + resident_count
+                resident_count += 1
+                continue
             else:
                 compress_layer_id = layer_counts[ratio]
                 layer_counts[ratio] += 1
+            self._index_layer_id[idx] = compress_layer_id
             self.layer_mapping[idx] = DeepSeekV4LayerItem(
                 compress_ratio=ratio,
                 compress_layer_id=compress_layer_id,
@@ -2273,6 +2342,28 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             compress_layer_id, loc, cache_nope_fp8_rope_bf16_pack
         )
 
+    def index_layer_id(self, layer_id: int) -> int:
+        """The layer's index in its ratio's indexer pool (see _init_compressed_layer_mapping)."""
+        index_ids = getattr(self, "_index_layer_id", None)
+        if index_ids is not None and index_ids[layer_id] is not None:
+            return index_ids[layer_id]
+        return self.layer_mapping[layer_id].compress_layer_id
+
+    def indexer_capture_layer_id(self, layer_id: int) -> int:
+        """The ratio-4 layer's slot in the indexer top-k capture: its rank among
+        the stage's ratio-4 layers in model order (the indexer-pool index puts
+        resident layers after the offloaded ones)."""
+        slots = getattr(self, "_c4_capture_slot", None)
+        if slots is not None and slots[layer_id] is not None:
+            return slots[layer_id]
+        return self.layer_mapping[layer_id].compress_layer_id
+
+    def _index_layer(self, layer_id: int) -> Tuple[int, int]:
+        """(compress ratio, indexer-pool layer index) of a layer."""
+        return self.layer_mapping[layer_id].compress_ratio, self.index_layer_id(
+            layer_id
+        )
+
     def _indexer_pool(self, compress_ratio: int) -> DeepSeekV4IndexerPool:
         pool = self.index_pools.get(compress_ratio)
         assert pool is not None, (
@@ -2285,9 +2376,9 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
     ) -> torch.Tensor:
         """Index-K rows at `slots` from the layer's latent source."""
         self.wait_layer_transfer(layer_id)
-        compress_ratio, compress_layer_id, _ = self.layer_mapping[layer_id]
+        compress_ratio, index_layer = self._index_layer(layer_id)
         return self._indexer_pool(compress_ratio).get_index_k_dequant(
-            compress_layer_id, slots
+            index_layer, slots
         )
 
     def get_low_ratio_index_k_fp4(
@@ -2296,19 +2387,17 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         """Packed fp4 index-K rows at `slots`: (payload int8 [n, 64], ue8m0 scales
         packed int32 [n]), the input layout of quantize_fp4_indexer_tensor."""
         self.wait_layer_transfer(layer_id)
-        compress_ratio, compress_layer_id, _ = self.layer_mapping[layer_id]
-        return self._indexer_pool(compress_ratio).get_index_k_fp4(
-            compress_layer_id, slots
-        )
+        compress_ratio, index_layer = self._index_layer(layer_id)
+        return self._indexer_pool(compress_ratio).get_index_k_fp4(index_layer, slots)
 
     def get_index_k_page_size(self, compress_ratio: int = 4) -> int:
         return self._indexer_pool(compress_ratio).page_size
 
     def get_index_k_with_scale_buffer(self, layer_id: int) -> torch.Tensor:
         self.wait_layer_transfer(layer_id)
-        compress_ratio, compress_layer_id, _ = self.layer_mapping[layer_id]
+        compress_ratio, index_layer = self._index_layer(layer_id)
         return self._indexer_pool(compress_ratio).get_index_k_with_scale_buffer(
-            compress_layer_id
+            index_layer
         )
 
     def low_ratio_index_k_is_split(self, layer_id: int) -> bool:
@@ -2330,16 +2419,16 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
 
     def get_index_k_fp4_payload_buffer(self, layer_id: int) -> torch.Tensor:
         self.wait_layer_transfer(layer_id)
-        compress_ratio, compress_layer_id, _ = self.layer_mapping[layer_id]
+        compress_ratio, index_layer = self._index_layer(layer_id)
         return self._indexer_pool(compress_ratio).get_index_k_fp4_payload_buffer(
-            compress_layer_id
+            index_layer
         )
 
     def get_index_k_fp4_scale_buffer(self, layer_id: int) -> torch.Tensor:
         self.wait_layer_transfer(layer_id)
-        compress_ratio, compress_layer_id, _ = self.layer_mapping[layer_id]
+        compress_ratio, index_layer = self._index_layer(layer_id)
         return self._indexer_pool(compress_ratio).get_index_k_fp4_scale_buffer(
-            compress_layer_id
+            index_layer
         )
 
     def get_index_k_scale_buffer(
@@ -2351,9 +2440,9 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         max_seq_len: int,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         self.wait_layer_transfer(layer_id)
-        compress_ratio, compress_layer_id, _ = self.layer_mapping[layer_id]
+        compress_ratio, index_layer = self._index_layer(layer_id)
         return self._indexer_pool(compress_ratio).get_index_k_scale_buffer(
-            compress_layer_id,
+            index_layer,
             seq_len_tensor,
             page_indices,
             seq_len_sum,
@@ -2367,9 +2456,9 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         index_k: torch.Tensor,
         index_k_scale: torch.Tensor,
     ) -> None:
-        compress_ratio, compress_layer_id, _ = self.layer_mapping[layer_id]
+        compress_ratio, index_layer = self._index_layer(layer_id)
         self._indexer_pool(compress_ratio).set_index_k_scale_buffer(
-            compress_layer_id, loc, index_k, index_k_scale
+            index_layer, loc, index_k, index_k_scale
         )
 
     def get_key_buffer(self, layer_id: int) -> torch.Tensor:
@@ -2502,7 +2591,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         loc: torch.Tensor,
         cache_k: torch.Tensor,
     ) -> None:
-        compress_ratio, compress_layer_id, _ = self.layer_mapping[layer_id]
+        compress_ratio, index_layer = self._index_layer(layer_id)
         return self._indexer_pool(compress_ratio).set_index_fp4(
-            compress_layer_id, loc, cache_k
+            index_layer, loc, cache_k
         )

@@ -1696,6 +1696,18 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             ) / ratio
         if ratio == 4:
             c4_frac = 1 / (4 * self.c4_shrink_factor)
+            if self.c4_shrink_factor > 1 and self.num_layers(4):
+                from sglang.srt.mem_cache.sparsity.factory import (
+                    hisparse_resident_layers,
+                )
+
+                # Resident layers (SGLANG_HISPARSE_RESIDENT_LAYERS) hold the whole
+                # ratio-4 history on the device.
+                layers = self.num_layers(4)
+                resident = len(hisparse_resident_layers(self.stage_owner_layers[4]))
+                c4_frac = ((layers - resident) / self.c4_shrink_factor + resident) / (
+                    4 * layers
+                )
             return (
                 c4_frac * self._get_paged_kv_bytes_per_token(4)
                 + 1 / 4 * self.indexer_bytes_per_token

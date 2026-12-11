@@ -152,3 +152,82 @@ def register_sparse_coordinator(coordinator: SparseCoordinator) -> None:
 
 def get_sparse_coordinator() -> Optional[SparseCoordinator]:
     return _global_sparse_coordinator
+
+
+def hisparse_resident_layers(c4_layer_ids) -> frozenset:
+    """DeepSeek-V4 ratio-4 layers kept resident in device memory under HiSparse.
+
+    ``SGLANG_HISPARSE_RESIDENT_LAYERS`` is a count k, spread evenly over
+    ``c4_layer_ids``, or a comma-separated list of layer ids. A resident layer
+    holds its whole compressed history in a device pool of its own and skips the
+    host pool, the swap-in and HiPage's paging; the other ratio-4 layers stay
+    under HiSparse, so the device and host budgets add up. At least one layer
+    must stay offloaded.
+    """
+    from sglang.srt.environ import envs
+
+    spec = (envs.SGLANG_HISPARSE_RESIDENT_LAYERS.get() or "").strip()
+    c4_layer_ids = list(c4_layer_ids)
+    if not spec or not c4_layer_ids:
+        return frozenset()
+    if "," in spec:
+        chosen = {int(tok) for tok in spec.split(",") if tok.strip()}
+        unknown = chosen - set(c4_layer_ids)
+        if unknown:
+            raise ValueError(
+                f"SGLANG_HISPARSE_RESIDENT_LAYERS: {sorted(unknown)} are not ratio-4 "
+                "layers"
+            )
+    else:
+        count = int(spec)
+        if count < 0:
+            raise ValueError("SGLANG_HISPARSE_RESIDENT_LAYERS must not be negative")
+        count = min(count, len(c4_layer_ids))
+        chosen = {
+            c4_layer_ids[int((j + 0.5) * len(c4_layer_ids) / count)]
+            for j in range(count)
+        }
+    if len(chosen) >= len(c4_layer_ids):
+        raise ValueError(
+            "SGLANG_HISPARSE_RESIDENT_LAYERS must leave at least one ratio-4 layer "
+            "offloaded"
+        )
+    return frozenset(chosen)
+
+
+def is_hisparse_fake_decode() -> bool:
+    """A PD decode server with the fake transfer backend: no prefill writes the
+    prompts' KV, each request is admitted with its prompt rows already allocated
+    (a decode-only emulation)."""
+    from sglang.srt.runtime_context import get_disagg
+
+    disagg = get_disagg()
+    return (
+        disagg.disaggregation_mode == "decode"
+        and getattr(disagg, "disaggregation_transfer_backend", None) == "fake"
+    )
+
+
+def check_hisparse_resident_layers_supported() -> None:
+    """Reject the paths that still assume every ratio-4 layer is in the HiSparse pools.
+
+    A prefill on the same server writes resident layers straight into their pool.
+    The PD receive path and the hierarchical cache do not know about resident
+    layers. A decode server with the fake transfer backend receives no KV, so it
+    only exercises the decode path and is allowed.
+    """
+    from sglang.srt.runtime_context import get_disagg
+
+    if (
+        get_disagg().disaggregation_mode not in (None, "null")
+        and not is_hisparse_fake_decode()
+    ):
+        raise ValueError(
+            "SGLANG_HISPARSE_RESIDENT_LAYERS is not supported with PD "
+            "disaggregation yet (a decode server with the fake transfer backend is)."
+        )
+    if get_memory().enable_hierarchical_cache:
+        raise ValueError(
+            "SGLANG_HISPARSE_RESIDENT_LAYERS is not supported with "
+            "--enable-hierarchical-cache yet."
+        )

@@ -2597,6 +2597,11 @@ class KVCacheConfigurator:
             reject_out_of_tree_path(
                 current_platform, subsystem="the HiSparse DSA KV pool"
             )
+            if (envs.SGLANG_HISPARSE_RESIDENT_LAYERS.get() or "").strip():
+                raise ValueError(
+                    "SGLANG_HISPARSE_RESIDENT_LAYERS is supported on DeepSeek-V4 "
+                    "only (its ratio-4 layers), not on a DSA model."
+                )
             PoolCls = (
                 HiPageDSATokenToKVPool
                 if envs.SGLANG_HISPARSE_PAGED.get()

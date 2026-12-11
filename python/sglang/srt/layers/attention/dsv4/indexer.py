@@ -946,13 +946,17 @@ class C4IndexerBackendMixin:
 
         # HiPage, all-resident decode graph: the top-k maps the selected positions
         # through the resident page table, so it emits the rows attention reads
-        # (device or host rows) and no swap-in runs. The logits keep the logical
-        # table: index keys are addressed by the logical loc.
+        # (device or host rows) and no swap-in runs. Only the offloaded ratio-4
+        # layers; the logits keep the logical table (index keys are addressed by
+        # the logical loc), as do the ratio-4 layers kept resident
+        # (SGLANG_HISPARSE_RESIDENT_LAYERS), read at the logical loc in their pool.
         topk_page_table = page_table
         hipage_resident_graph = (
             hisparse_decode
             and hisparse_coordinator.enable_resident
             and get_capture_attention_variant() == HIPAGE_RESIDENT
+            and c4_indexer.layer_id
+            not in getattr(token_to_kv_pool, "c4_resident_layer_ids", ())
         )
         if hipage_resident_graph:
             topk_page_table = hisparse_coordinator.resident_page_table_for(
@@ -1139,7 +1143,15 @@ class C4IndexerBackendMixin:
             else:
                 run_paged_indexer(all_rows, deep_gemm_metadata)
 
-        if hisparse_coordinator is not None:
+        if hisparse_coordinator is not None and c4_indexer.layer_id in getattr(
+            token_to_kv_pool, "c4_resident_layer_ids", ()
+        ):
+            # Resident ratio-4 layer: the page indices already address its full-size
+            # pool. flash_mla C4 attention requires int32 page indices.
+            core_metadata.c4_sparse_page_indices = (
+                core_metadata.c4_sparse_page_indices.to(torch.int32)
+            )
+        elif hisparse_coordinator is not None:
             if hisparse_decode:
                 compress_layer_id = token_to_kv_pool.layer_mapping[
                     c4_indexer.layer_id
@@ -1168,10 +1180,13 @@ class C4IndexerBackendMixin:
                 )
 
         if capture_enabled:
-            compress_layer_id = token_to_kv_pool.layer_mapping[
-                c4_indexer.layer_id
-            ].compress_layer_id
-            indexer_capturer.capture(compress_layer_id, raw_indices)
+            # The layer's rank among the ratio-4 layers in model order: resident
+            # ratio-4 layers number their KV pool from 0 like the offloaded ones,
+            # so compress_layer_id collides, and the indexer-pool index reorders.
+            indexer_capturer.capture(
+                token_to_kv_pool.indexer_capture_layer_id(c4_indexer.layer_id),
+                raw_indices,
+            )
 
 
 class C4Indexer(nn.Module):
