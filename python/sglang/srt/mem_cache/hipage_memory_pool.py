@@ -457,9 +457,10 @@ class HiPageC4DevicePool(HiSparseC4DevicePool):
             [host_rows * item] * self.layer_num, device=self.device
         )
         if allocation_bytes > available_bytes:
+            # Worded as the host pools' check, which sizing tools read.
             raise ValueError(
-                "Not enough host memory for the HiSparse ratio-4 host rows: "
-                f"{allocation_bytes / 1e9:.2f} GB requested, "
+                "Not enough host memory for the HiPage ratio-4 host rows. "
+                f"Requesting {allocation_bytes / 1e9:.2f} GB but only have "
                 f"{available_bytes / 1e9:.2f} GB free."
             )
         fam = ElasticFamily(

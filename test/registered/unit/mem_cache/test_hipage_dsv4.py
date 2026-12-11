@@ -186,6 +186,47 @@ class TestPagedC4Pool(_PoolCase):
         )
         self.assertEqual(el["dev_max_page"], c4.size // C4)
 
+    def test_resident_layers_stay_out_of_the_range(self):
+        # SGLANG_HISPARSE_RESIDENT_LAYERS: layer 3 keeps its whole history in plain
+        # device rows of its own; the range, its host rows, its pointers (and so the
+        # paging groups and the row cache) cover the two offloaded layers only.
+        pool = self._paged_pool(resident="3,")
+        c4, resident = pool.c4_kv_pool, pool.c4_resident_kv_pool
+        self.assertIsInstance(c4, HiPageC4DevicePool)
+        self.assertEqual(c4.layer_num, 2)
+        self.assertEqual(c4._hs_va.layer_num, 2)
+        self.assertEqual(len(c4.hs_layer_ptrs()), 2)
+        self.assertEqual(len(c4.hs_host_region()), 2)
+        # The offloaded layers keep host rows for the whole logical space.
+        self.assertEqual(c4._hs_va.host_rows, pool.c4_logical_size + C4)
+        self.assertNotIsInstance(resident, HiSparseC4DevicePool)
+        self.assertIsNone(getattr(resident, "_hs_va", None))
+        self.assertEqual(resident.layer_num, 1)
+        # Plain device rows for the full logical pool: every logical ratio-4 row the
+        # allocator's map can name (its padding page included) is a row of its own.
+        self.assertGreaterEqual(
+            resident.kv_buffer[0].shape[0] * C4, pool.c4_logical_size + C4
+        )
+        # Reads: the resident layer its own rows, an offloaded one its range.
+        self.assertEqual(
+            pool.get_extra_key_buffer(3).data_ptr(),
+            resident.get_key_buffer(0).data_ptr(),
+        )
+        self.assertEqual(
+            pool.get_extra_key_buffer(5).data_ptr(), c4.get_key_buffer(1).data_ptr()
+        )
+        # Index keys of their own, after the offloaded layers'.
+        self.assertEqual([pool.index_layer_id(l) for l in (1, 3, 5)], [0, 2, 1])
+
+    def test_without_resident_layers_the_range_holds_every_ratio_four_layer(self):
+        pool = self._paged_pool(resident="")
+        self.assertIsNone(pool.c4_resident_kv_pool)
+        self.assertEqual(pool.c4_kv_pool._hs_va.layer_num, 3)
+        self.assertEqual(
+            [pool.index_layer_id(l) for l in (1, 3, 5)],
+            [pool.layer_mapping[l].compress_layer_id for l in (1, 3, 5)],
+        )
+
     def test_paged_off_builds_the_plain_pool(self):
         with mock.patch.dict(os.environ, {"SGLANG_HISPARSE_PAGED": ""}):
             pool = _pool()
@@ -239,6 +280,33 @@ class TestPagedC4Pool(_PoolCase):
         self.assertEqual(host.available_size(), host.size - 2 * C4)
         host.free(slots)
         self.assertEqual(host.available_size(), host.size)
+
+
+class TestPagedHostPoolLog(_PoolCase):
+    def test_the_host_pool_line_is_the_one_sizing_tools_read(self):
+        # choose_resident_layers.py reads the offloaded layer count and the page
+        # bytes from this line; under HiPage the host pool is mapped, not allocated.
+        import re
+
+        pool = self._paged_pool(resident="3,")
+        c4 = pool.c4_kv_pool
+        with self.assertLogs(hc.logger, "INFO") as logs:
+            _HiPageDSV4Host(
+                pool_name="dsv4_hisparse_c4",
+                device_buffers=c4.kv_buffer,
+                item_bytes=c4.bytes_per_page_padded,
+                num_host_pages=c4._hs_va.host_rows // C4,
+                slot_page_size=C4,
+                layout="layer_first",
+                pin_memory=False,
+                hs_device_pool=c4,
+            )
+        found = re.findall(
+            r"paged pool 'dsv4_hisparse_c4' \(layers=([0-9]+), pages=[0-9]+, "
+            r"item_bytes=([0-9]+)",
+            "\n".join(logs.output),
+        )
+        self.assertEqual(found, [("2", str(PAGE_BYTES))])
 
 
 class _Reclaimer:

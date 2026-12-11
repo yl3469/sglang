@@ -117,10 +117,17 @@ class _HiPageDSV4Host(DeepSeekV4PagedHostPool):
         self.data_ptrs = make_kernel_ptr_table(
             self.data_refs, self.gpu_device, host_memory_registered=False
         )
+        # The line DeepSeekV4PagedHostPool logs for its own allocation, which
+        # sizing tools read (layers: the offloaded ratio-4 layers).
         logger.info(
-            "HiSparse unified VA: DeepSeek-V4 host pool of %d pages mapped in the "
-            "device pool's range",
+            "Mapping %.2f GB host memory for V4 paged pool '%s' (layers=%d, "
+            "pages=%d, item_bytes=%d, layout=%s) in the device pool's range.",
+            self.layer_num * self.num_host_pages * self.item_bytes / 1e9,
+            self.pool_name,
+            self.layer_num,
             self.num_host_pages,
+            self.item_bytes,
+            self.layout,
         )
 
     def destroy(self):
